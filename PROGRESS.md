@@ -11,7 +11,7 @@
 - V2 macOS: added AVFoundation composition output at 30 FPS without changing video playback speed.
 - V2 macOS: added event-driven checks for active Space/app changes, AX window movement/resize, screen sleep/wake, session lock/unlock, external power, and Low Power Mode. The player is paused and desktop windows are hidden while a blocker is active.
 - V2 macOS: the host `cargo build --offline --workspace` succeeds after these changes. This confirms compilation only; no playback or pause/resume behavior has been run.
-- V2 Windows: added WinEvent foreground/window hooks, WTS lock notifications, and registered power/display notifications. The intended response is to pause Media Foundation and hide the wallpaper HWND; the code is not Windows-compiled or runtime-tested here.
+- V2 Windows: added WinEvent foreground/window hooks, WTS lock notifications, and registered AC/battery, Battery Saver, and display-state notifications. The intended response is to pause Media Foundation and hide the wallpaper HWND; the code is not Windows-compiled or runtime-tested here.
 - On this Apple Silicon Mac, `cargo build --offline --workspace` previously succeeded for the host target. This confirms compilation only; playback has not been run.
 
 ## In progress
@@ -22,9 +22,9 @@
 
 ## Next
 
-- Finish V2 event handling in both native backends and update the CLI/core policy as needed.
-- Build the workspace on this Mac; Windows target compilation and runtime verification are unavailable here unless a Windows toolchain/machine is provided.
-- Give the user concrete steps to measure process RAM, CPU, and GPU use during 1080p30 playback and pause/resume states.
+- V2 remains incomplete on Windows until the 30 FPS cap is implemented through a suitable renderer and the Windows backend is compiled and exercised.
+- Verify macOS state transitions and measure resource use with a supplied 1080p30 MP4.
+- Compile and verify the Windows backend on Windows 10/11, including 24H2, then measure resource use there.
 - Stop before V3 and V4.
 
 ## Known bugs and limitations
