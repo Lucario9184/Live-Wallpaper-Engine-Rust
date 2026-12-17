@@ -6,8 +6,7 @@ impl WallpaperBackend for WindowsBackend {
     fn run(&self, config: &WallpaperConfig) -> Result<(), BackendError> {
         #[cfg(target_os = "windows")]
         {
-            let _ = config;
-            Err(BackendError::new("Windows Media Foundation backend is being implemented"))
+            native::run(config)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -16,3 +15,6 @@ impl WallpaperBackend for WindowsBackend {
         }
     }
 }
+
+#[cfg(target_os = "windows")]
+mod native;
