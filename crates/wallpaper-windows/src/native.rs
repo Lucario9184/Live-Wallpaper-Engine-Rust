@@ -1,6 +1,10 @@
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use wallpaper_core::{BackendError, WallpaperConfig};
+use std::{
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+use wallpaper_core::{AppData, AppSettings, BackendError, WallpaperConfig};
 use windows::{
     Win32::{
         Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -46,6 +50,10 @@ use windows::{
         },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            Controls::Dialogs::{
+                GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+                OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            },
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
                 Shell_NotifyIconW,
@@ -57,19 +65,21 @@ use windows::{
                 EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW,
                 FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
                 GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HWND_BOTTOM,
-                IDI_APPLICATION, IsZoomed, LoadIconW, MF_STRING, MSG, OBJID_WINDOW,
-                PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-                PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, PostThreadMessageW,
-                RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-                SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TPM_NONOTIFY,
-                TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+                IDI_APPLICATION, IsZoomed, LoadIconW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
+                MF_STRING, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+                PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
+                PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+                SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+                TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
                 WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU,
                 WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
                 WNDCLASSW,
             },
         },
     },
-    core::{BSTR, Error as WindowsError, IUnknown, Result as WindowsResult, implement, w},
+    core::{
+        BSTR, Error as WindowsError, IUnknown, PCWSTR, PWSTR, Result as WindowsResult, implement, w,
+    },
 };
 
 const PROGMAN_SPAWN_WORKERW: u32 = 0x052C;
@@ -78,6 +88,9 @@ const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 2;
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_COMMAND_PAUSE: usize = 1001;
 const TRAY_COMMAND_QUIT: usize = 1002;
+const TRAY_COMMAND_CHOOSE_VIDEO: usize = 1003;
+const TRAY_COMMAND_NEXT_VIDEO: usize = 1004;
+const TRAY_COMMAND_LIBRARY_BASE: usize = 2000;
 const DISPLAY_STATE_OFF: u8 = 0;
 const BATTERY_POWER_SOURCE: u8 = 1;
 
@@ -88,8 +101,12 @@ static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 static FOREGROUND_COVERS_WALLPAPER: AtomicBool = AtomicBool::new(false);
 static MANUAL_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static APP_DATA: OnceLock<AppData> = OnceLock::new();
+static LIBRARY_MENU_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static PENDING_VIDEO_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
+    let _ = APP_DATA.set(config.app_data.clone());
     let _com = ComApartment::initialize()?;
     let _media_foundation = MediaFoundation::initialize()?;
 
@@ -152,8 +169,16 @@ pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
     reconcile_playback(&engine, hwnd, &mut paused, &mut initialized)?;
     eprintln!("wallpaper: Windows Media Foundation playback ready (D3D11 device attached)");
 
-    message_loop(&engine, hwnd, &mut paused, &mut initialized)
-        .map_err(|error| logged("run wallpaper window message loop", error))?;
+    let mut settings = config.settings.clone();
+    message_loop(
+        &engine,
+        hwnd,
+        &mut paused,
+        &mut initialized,
+        &config.app_data,
+        &mut settings,
+    )
+    .map_err(|error| logged("run wallpaper window message loop", error))?;
     unsafe {
         engine
             .Shutdown()
@@ -548,6 +573,39 @@ fn reconcile_playback(
     Ok(())
 }
 
+fn switch_media_source(
+    engine: &IMFMediaEngine,
+    hwnd: HWND,
+    paused: &mut bool,
+    initialized: &mut bool,
+    app_data: &AppData,
+    settings: &mut AppSettings,
+    selected_path: &Path,
+) -> Result<(), BackendError> {
+    let path = app_data.import_video(selected_path).map_err(|error| {
+        logged_message("import selected MP4 into video library", &error.to_string())
+    })?;
+    let media_uri = file_uri(&path)
+        .map_err(|error| logged("convert selected MP4 path to a Media Foundation URL", error))?;
+    unsafe {
+        engine
+            .Pause()
+            .map_err(|error| logged("pause before changing wallpaper video", error))?;
+        engine
+            .SetSource(&BSTR::from(media_uri))
+            .map_err(|error| logged("open selected MP4 in Media Foundation", error))?;
+        engine
+            .SetLoop(true)
+            .map_err(|error| logged("enable looping for selected MP4", error))?;
+    }
+    settings.last_video = Some(path);
+    if let Err(error) = app_data.save_settings(settings) {
+        eprintln!("wallpaper: save last-used video setting failed: {error}");
+    }
+    *initialized = false;
+    reconcile_playback(engine, hwnd, paused, initialized)
+}
+
 fn foreground_window_covers_wallpaper() -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
@@ -703,15 +761,70 @@ fn show_tray_menu(hwnd: HWND) {
             return;
         }
     };
+    let mut menu_failed = false;
+    for (id, label) in [
+        (TRAY_COMMAND_CHOOSE_VIDEO, "Choose video…"),
+        (TRAY_COMMAND_NEXT_VIDEO, "Next video"),
+    ] {
+        if let Err(error) = append_text_menu_item(menu, id, label) {
+            eprintln!("wallpaper: populate tray menu failed: {error}");
+            menu_failed = true;
+            break;
+        }
+    }
+    let app_data = APP_DATA.get();
+    let videos = app_data
+        .and_then(|data| data.library_videos().ok())
+        .unwrap_or_default();
+    if !videos.is_empty() && !menu_failed {
+        let _ = unsafe {
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())
+                .and_then(|()| AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Library")))
+        }
+        .map_err(|error| {
+            eprintln!("wallpaper: add library heading to tray menu failed: {error}");
+            menu_failed = true;
+        });
+        let current = app_data.and_then(|data| data.load_settings().ok()?.last_video);
+        *LIBRARY_MENU_PATHS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = videos.clone();
+        for (index, path) in videos.iter().take(60_000).enumerate() {
+            if menu_failed {
+                break;
+            }
+            let marker = if current.as_ref() == Some(path) {
+                "* "
+            } else {
+                "  "
+            };
+            let label = format!(
+                "{marker}{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+            if let Err(error) =
+                append_text_menu_item(menu, TRAY_COMMAND_LIBRARY_BASE + index, &label)
+            {
+                eprintln!("wallpaper: add library video to tray menu failed: {error}");
+                menu_failed = true;
+            }
+        }
+    }
     let pause_label = if MANUAL_PAUSED.load(Ordering::SeqCst) {
-        w!("Resume")
+        "Resume"
     } else {
-        w!("Pause")
+        "Pause"
     };
-    let append_pause = unsafe { AppendMenuW(menu, MF_STRING, TRAY_COMMAND_PAUSE, pause_label) };
-    let append_quit = unsafe { AppendMenuW(menu, MF_STRING, TRAY_COMMAND_QUIT, w!("Quit")) };
-    if let Err(error) = append_pause.and(append_quit) {
-        eprintln!("wallpaper: populate tray menu failed: {error}");
+    if !menu_failed {
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
+            .and_then(|()| append_text_menu_item(menu, TRAY_COMMAND_PAUSE, pause_label))
+            .and_then(|()| append_text_menu_item(menu, TRAY_COMMAND_QUIT, "Quit"))
+            .map_err(|error| {
+                eprintln!("wallpaper: populate tray menu failed: {error}");
+                menu_failed = true;
+            });
+    }
+    if menu_failed {
         let _ = unsafe { DestroyMenu(menu) };
         return;
     }
@@ -738,13 +851,89 @@ fn show_tray_menu(hwnd: HWND) {
     let _ = unsafe { PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0)) };
     let _ = unsafe { DestroyMenu(menu) };
 
-    if selected == TRAY_COMMAND_PAUSE {
+    if selected == TRAY_COMMAND_CHOOSE_VIDEO {
+        if let Some(path) = choose_video_path(hwnd) {
+            queue_video_change(path);
+        }
+    } else if selected == TRAY_COMMAND_NEXT_VIDEO {
+        if let Some(path) = next_library_video() {
+            queue_video_change(path);
+        }
+    } else if selected >= TRAY_COMMAND_LIBRARY_BASE {
+        let index = selected - TRAY_COMMAND_LIBRARY_BASE;
+        let path = LIBRARY_MENU_PATHS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(index)
+            .cloned();
+        if let Some(path) = path {
+            queue_video_change(path);
+        }
+    } else if selected == TRAY_COMMAND_PAUSE {
         let should_pause = !MANUAL_PAUSED.load(Ordering::SeqCst);
         MANUAL_PAUSED.store(should_pause, Ordering::SeqCst);
         notify_state_change();
     } else if selected == TRAY_COMMAND_QUIT {
         unsafe { PostQuitMessage(0) };
     }
+}
+
+fn append_text_menu_item(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    id: usize,
+    text: &str,
+) -> WindowsResult<()> {
+    let wide = text
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(wide.as_ptr())) }
+}
+
+fn queue_video_change(path: PathBuf) {
+    *PENDING_VIDEO_PATH
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(path);
+    notify_state_change();
+}
+
+fn next_library_video() -> Option<PathBuf> {
+    let app_data = APP_DATA.get()?;
+    let settings = app_data.load_settings().ok()?;
+    let videos = app_data.library_videos().ok()?;
+    if videos.is_empty() {
+        return None;
+    }
+    let next = videos
+        .iter()
+        .position(|path| settings.last_video.as_ref() == Some(path))
+        .map_or(0, |index| (index + 1) % videos.len());
+    videos.get(next).cloned()
+}
+
+fn choose_video_path(hwnd: HWND) -> Option<PathBuf> {
+    let filter = "MP4 videos\0*.mp4\0\0".encode_utf16().collect::<Vec<_>>();
+    let mut file = vec![0u16; 32_768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        lpstrDefExt: w!("mp4"),
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return None;
+    }
+    let length = file
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(file.len());
+    Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &file[..length],
+    )))
 }
 
 unsafe extern "system" fn find_worker_behind_icons(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -769,6 +958,8 @@ fn message_loop(
     hwnd: HWND,
     paused: &mut bool,
     initialized: &mut bool,
+    app_data: &AppData,
+    settings: &mut AppSettings,
 ) -> WindowsResult<()> {
     let mut message = MSG::default();
     loop {
@@ -780,8 +971,24 @@ fn message_loop(
             return Err(WindowsError::from_thread());
         }
         if message.message == STATE_CHANGE_MESSAGE {
-            if let Err(error) = reconcile_playback(engine, hwnd, paused, initialized) {
-                eprintln!("wallpaper: update V2 playback state failed: {error}");
+            let pending_video = PENDING_VIDEO_PATH
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+            if let Some(path) = pending_video {
+                if let Err(error) = switch_media_source(
+                    engine,
+                    hwnd,
+                    paused,
+                    initialized,
+                    app_data,
+                    settings,
+                    &path,
+                ) {
+                    eprintln!("wallpaper: switch wallpaper video failed: {error}");
+                }
+            } else if let Err(error) = reconcile_playback(engine, hwnd, paused, initialized) {
+                eprintln!("wallpaper: update playback state failed: {error}");
             }
             continue;
         }

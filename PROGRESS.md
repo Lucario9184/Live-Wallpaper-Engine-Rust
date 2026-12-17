@@ -17,6 +17,7 @@
 - V2 macOS startup/resume: shows desktop-level windows and starts playback before the first blocker snapshot. Pausing leaves the player layer visible on its last frame.
 - User-reported Mac verification: the wallpaper starts and works on the user's Mac. This result was not independently observed in this work session; runtime V2 state transitions remain unverified here.
 - V3 step 1: added native pause/resume and quit menus: a macOS menu bar status item and a Windows notification-area icon using native OS APIs. The macOS release build passes; menu runtime behavior and Windows compilation/runtime have not been verified.
+- V3 step 2: added platform-specific app-data folders, an MP4 library that imports chosen/command-line videos, a small dependency-free TOML settings file, and no-argument startup from the last valid saved video. Added macOS and Windows menu actions for choosing, advancing, and selecting library videos. Mac-host release build passes; Windows-specific code is not compiled here.
 - macOS release build: `cargo build --release -p wallpaper --offline` succeeds. This confirms compilation only.
 - V2 Windows: added WinEvent foreground/window hooks, WTS lock notifications, and registered AC/battery, Battery Saver, and display-state notifications. The intended response is to pause Media Foundation and hide the wallpaper HWND; the code is not Windows-compiled or runtime-tested here.
 - Attempted real-video run with a local 29.97-second MP4. The run created the looper and called `play()`, then exited because `NSScreen.screens` returned zero screens in this command environment. Looping is not confirmed.
@@ -24,7 +25,7 @@
 
 ## In progress
 
-- V3 step 2 in progress: implement video import/switching, app-data library, last-used startup, and TOML settings.
+- V3 step 3 in progress: add scaling, rotation, pause-on-battery, launch-at-login, and monitor-change handling.
 
 - Verify the macOS observer behavior on macOS 13+ with a 1080p30 MP4 and Accessibility permission enabled.
 - Verify the Windows backend on Windows 10/11, including Windows 11 24H2, with a Windows Rust target installed.
@@ -32,7 +33,6 @@
 
 ## Next
 
-- V3 step 2: implement video choosing, library import/switching, last-used startup, and TOML settings.
 - V3 step 3: add scaling, rotation, pause-on-battery, launch-at-login, and monitor-change handling.
 - Stop after V3; do not start V4.
 
@@ -41,6 +41,7 @@
 - The user reports that macOS wallpaper playback works. V2 state transitions and the new V3 UI still need runtime verification on macOS; this runner reports no screens when launched from the command environment.
 - Windows playback and all Windows UI remain untested on Windows 10/11.
 - The Windows tray implementation is present but was not compiled or run on Windows in this environment.
+- V3 menu actions and media switching have only been build-checked on the Mac host; this runner cannot display the macOS windows/menus because it reports no screens.
 - Windows cross-target compilation and Windows 10/11/24H2 runtime behavior have not been verified here.
 - Without Accessibility permission, workspace activation/deactivation, hide/unhide, termination, and Space notifications re-check coverage. A minimize or close within an app that stays active still needs Accessibility notification support; this limitation remains.
 - CPU/GPU/private-RAM targets have not been measured. The <80 MB private RAM, <2% of one CPU core, and <5% GPU figures are targets only.
@@ -58,6 +59,7 @@ From the repository root:
 cargo fetch
 cargo build --workspace
 cargo run -p wallpaper -- /path/to/video.mp4
+cargo run -p wallpaper
 ```
 
 `cargo build --offline --workspace` is the cached-dependency build option on this Mac. Windows compilation requires a Windows Rust target, SDK/toolchain, and verification on Windows 10/11.

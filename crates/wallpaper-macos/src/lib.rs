@@ -27,7 +27,10 @@ mod native {
         rc::Retained,
         runtime::{AnyClass, AnyObject},
     };
-    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
+    use objc2_app_kit::{
+        NSApplication, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStatusBar,
+        NSStatusItem,
+    };
     use objc2_av_foundation::{
         AVMutableVideoComposition, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
         AVURLAsset,
@@ -37,10 +40,10 @@ mod native {
     use std::{
         ffi::{CStr, CString, c_char, c_void},
         os::unix::ffi::OsStrExt,
-        path::Path,
+        path::{Path, PathBuf},
         ptr,
     };
-    use wallpaper_core::{BackendError, TARGET_FPS, WallpaperConfig};
+    use wallpaper_core::{AppData, AppSettings, BackendError, TARGET_FPS, WallpaperConfig};
 
     const CG_WINDOW_LIST_ON_SCREEN_ABOVE_WINDOW: u32 = 1 << 1;
     const CG_WINDOW_LEVEL_DESKTOP_KEY: i32 = 2;
@@ -391,9 +394,20 @@ mod native {
             windows.clone(),
             wallpaper_displays,
             looper,
+            config.app_data.clone(),
+            config.settings.clone(),
+            config.video_path.clone(),
         ));
         let runtime_ptr = runtime.as_mut() as *mut RuntimeState;
-        let _menu = MacMenu::new(main_thread, runtime_ptr)?;
+        let library_videos = config
+            .app_data
+            .library_videos()
+            .map_err(|error| BackendError::new(format!("read wallpaper video library: {error}")))?;
+        let menu = MacMenu::new(main_thread, runtime_ptr, &library_videos)?;
+        runtime.pause_menu_item = Retained::as_ptr(&menu.pause_item);
+        runtime.library_menu = Retained::as_ptr(&menu.library_menu);
+        runtime.menu_target = Retained::as_ptr(&menu.target);
+        let _menu = menu;
         register_power_and_workspace_events(runtime_ptr, &mut runtime)?;
         let power_source = unsafe {
             IOPSNotificationCreateRunLoopSource(
@@ -428,9 +442,15 @@ mod native {
 
     struct RuntimeState {
         player: *const AnyObject,
-        looper: Retained<AVPlayerLooper>,
+        looper: Option<Retained<AVPlayerLooper>>,
         windows: Vec<*mut AnyObject>,
         displays: Vec<WallpaperDisplay>,
+        app_data: AppData,
+        settings: AppSettings,
+        current_video: PathBuf,
+        library_menu: *const NSMenu,
+        menu_target: *const MenuTarget,
+        pause_menu_item: *const NSMenuItem,
         observers: Vec<*mut AnyObject>,
         power_source: *const c_void,
         accessibility: AccessibilityWatch,
@@ -447,12 +467,21 @@ mod native {
             windows: Vec<*mut AnyObject>,
             displays: Vec<WallpaperDisplay>,
             looper: Retained<AVPlayerLooper>,
+            app_data: AppData,
+            settings: AppSettings,
+            current_video: PathBuf,
         ) -> Self {
             Self {
                 player,
-                looper,
+                looper: Some(looper),
                 windows,
                 displays,
+                app_data,
+                settings,
+                current_video,
+                library_menu: ptr::null(),
+                menu_target: ptr::null(),
+                pause_menu_item: ptr::null(),
                 observers: Vec::new(),
                 power_source: ptr::null(),
                 accessibility: AccessibilityWatch::new(),
@@ -472,7 +501,11 @@ mod native {
                 RuntimeEvent::Awake => self.asleep = false,
                 RuntimeEvent::Reevaluate => {}
                 RuntimeEvent::PlaybackItemEnded => {
-                    let loop_count = unsafe { self.looper.loopCount() };
+                    let loop_count = self
+                        .looper
+                        .as_ref()
+                        .map(|looper| unsafe { looper.loopCount() })
+                        .unwrap_or(0);
                     if loop_count > 0 && !self.loop_confirmation_logged {
                         self.loop_confirmation_logged = true;
                         eprintln!(
@@ -569,6 +602,154 @@ mod native {
         fn toggle_manual_pause(&mut self) {
             self.manual_paused = !self.manual_paused;
             self.refresh();
+            if !self.pause_menu_item.is_null() {
+                let title = NSString::from_str(if self.manual_paused {
+                    "Resume"
+                } else {
+                    "Pause"
+                });
+                unsafe { &*self.pause_menu_item }.setTitle(&title);
+            }
+        }
+
+        fn choose_video(&mut self) {
+            let mtm = MainThreadMarker::new().unwrap();
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseFiles(true);
+            panel.setCanChooseDirectories(false);
+            if panel.runModal() != NSModalResponseOK {
+                return;
+            }
+            let Some(url) = panel.URLs().firstObject() else {
+                eprintln!("wallpaper: video chooser returned no URL");
+                return;
+            };
+            let Some(path) = url.path() else {
+                eprintln!("wallpaper: selected video URL has no filesystem path");
+                return;
+            };
+            self.switch_to_video(PathBuf::from(path.to_string()));
+        }
+
+        fn next_video(&mut self) {
+            let videos = match self.app_data.library_videos() {
+                Ok(videos) => videos,
+                Err(error) => {
+                    eprintln!("wallpaper: read video library failed: {error}");
+                    return;
+                }
+            };
+            if videos.is_empty() {
+                return;
+            }
+            let next_index = videos
+                .iter()
+                .position(|path| path == &self.current_video)
+                .map_or(0, |index| (index + 1) % videos.len());
+            self.switch_to_video(videos[next_index].clone());
+        }
+
+        fn select_library_video(&mut self, index: usize) {
+            match self.app_data.library_videos() {
+                Ok(videos) => {
+                    if let Some(path) = videos.get(index) {
+                        self.switch_to_video(path.clone());
+                    }
+                }
+                Err(error) => eprintln!("wallpaper: read video library failed: {error}"),
+            }
+        }
+
+        fn switch_to_video(&mut self, selected_path: PathBuf) {
+            let path = match self.app_data.import_video(&selected_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("wallpaper: import selected MP4 into video library failed: {error}");
+                    return;
+                }
+            };
+            let url = match file_url(&path) {
+                Ok(url) => url,
+                Err(error) => {
+                    eprintln!("wallpaper: prepare selected video failed: {error}");
+                    return;
+                }
+            };
+            let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&*url.cast::<NSURL>(), None) };
+            let item = unsafe {
+                AVPlayerItem::playerItemWithAsset(&asset, MainThreadMarker::new().unwrap())
+            };
+            let composition =
+                unsafe { AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&asset) };
+            let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
+            unsafe {
+                composition.setFrameDuration(frame_duration);
+                item.setVideoComposition(Some(&composition));
+            }
+
+            let player = unsafe { &*(self.player as *const AVQueuePlayer) };
+            if let Some(old_looper) = self.looper.take() {
+                unsafe { old_looper.disableLooping() };
+                unsafe { player.pause() };
+                unsafe { player.removeAllItems() };
+                drop(old_looper);
+            }
+            let looper =
+                unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(player, &item) };
+            self.looper = Some(looper);
+            self.current_video = path.clone();
+            self.settings.last_video = Some(path);
+            self.loop_confirmation_logged = false;
+            if let Err(error) = self.app_data.save_settings(&self.settings) {
+                eprintln!("wallpaper: save last-used video setting failed: {error}");
+            }
+            self.update_library_menu();
+            if self.conditions.is_blocked() {
+                unsafe { player.pause() };
+            } else {
+                unsafe { player.play() };
+            }
+            self.refresh();
+        }
+
+        fn update_library_menu(&self) {
+            if self.library_menu.is_null() || self.menu_target.is_null() {
+                return;
+            }
+            let videos = match self.app_data.library_videos() {
+                Ok(videos) => videos,
+                Err(error) => {
+                    eprintln!("wallpaper: refresh video library menu failed: {error}");
+                    return;
+                }
+            };
+            let mtm = MainThreadMarker::new().unwrap();
+            let menu = unsafe { &*self.library_menu };
+            menu.removeAllItems();
+            let target = unsafe { &*self.menu_target };
+            if videos.is_empty() {
+                let title = NSString::from_str("No videos yet");
+                let key = NSString::from_str("");
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &title,
+                        None,
+                        &key,
+                    )
+                };
+                item.setEnabled(false);
+                menu.addItem(&item);
+                return;
+            }
+            for (index, path) in videos.iter().enumerate() {
+                let title = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                menu.addItem(&MacMenu::video_item(mtm, &title, index, target));
+            }
         }
 
         fn update_focused_accessibility_window(&mut self) {
@@ -633,17 +814,32 @@ mod native {
 
         impl MenuTarget {
             #[unsafe(method(togglePause:))]
-            fn toggle_pause(&self, sender: &AnyObject) {
+            fn toggle_pause(&self, _sender: &AnyObject) {
                 let runtime = self.ivars().runtime.get();
                 if let Some(runtime) = unsafe { runtime.as_mut() } {
                     runtime.toggle_manual_pause();
-                    let title = NSString::from_str(if runtime.manual_paused {
-                        "Resume"
-                    } else {
-                        "Pause"
-                    });
-                    let menu_item = unsafe { &*(sender as *const AnyObject as *const NSMenuItem) };
-                    menu_item.setTitle(&title);
+                }
+            }
+
+            #[unsafe(method(chooseVideo:))]
+            fn choose_video(&self, _sender: &AnyObject) {
+                if let Some(runtime) = unsafe { self.ivars().runtime.get().as_mut() } {
+                    runtime.choose_video();
+                }
+            }
+
+            #[unsafe(method(nextVideo:))]
+            fn next_video(&self, _sender: &AnyObject) {
+                if let Some(runtime) = unsafe { self.ivars().runtime.get().as_mut() } {
+                    runtime.next_video();
+                }
+            }
+
+            #[unsafe(method(playLibraryVideo:))]
+            fn play_library_video(&self, sender: &AnyObject) {
+                if let Some(runtime) = unsafe { self.ivars().runtime.get().as_mut() } {
+                    let item = unsafe { &*(sender as *const AnyObject as *const NSMenuItem) };
+                    runtime.select_library_video(item.tag().max(0) as usize);
                 }
             }
 
@@ -667,11 +863,17 @@ mod native {
     struct MacMenu {
         status_bar: Retained<NSStatusBar>,
         status_item: Retained<NSStatusItem>,
-        _target: Retained<MenuTarget>,
+        target: Retained<MenuTarget>,
+        pause_item: Retained<NSMenuItem>,
+        library_menu: Retained<NSMenu>,
     }
 
     impl MacMenu {
-        fn new(mtm: MainThreadMarker, runtime: *mut RuntimeState) -> Result<Self, BackendError> {
+        fn new(
+            mtm: MainThreadMarker,
+            runtime: *mut RuntimeState,
+            videos: &[PathBuf],
+        ) -> Result<Self, BackendError> {
             let target = MenuTarget::new(mtm, runtime);
             let status_bar = NSStatusBar::systemStatusBar();
             let status_item = status_bar.statusItemWithLength(-1.0);
@@ -683,8 +885,40 @@ mod native {
 
             let menu_title = NSString::from_str("Wallpaper");
             let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &menu_title);
+            let choose_item = Self::action_item(mtm, "Choose Video…", sel!(chooseVideo:), &target);
+            let next_item = Self::action_item(mtm, "Next Video", sel!(nextVideo:), &target);
             let pause_item = Self::action_item(mtm, "Pause", sel!(togglePause:), &target);
+            let library_title = NSString::from_str("Library");
+            let library_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &library_title);
+            for (index, path) in videos.iter().enumerate() {
+                let title = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                library_menu.addItem(&Self::video_item(mtm, &title, index, &target));
+            }
+            if videos.is_empty() {
+                let empty_title = NSString::from_str("No videos yet");
+                let key = NSString::from_str("");
+                let empty_item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &empty_title,
+                        None,
+                        &key,
+                    )
+                };
+                empty_item.setEnabled(false);
+                library_menu.addItem(&empty_item);
+            }
+            let library_item = Self::plain_item(mtm, "Library");
+            library_item.setSubmenu(Some(&library_menu));
             let quit_item = Self::action_item(mtm, "Quit", sel!(quit:), &target);
+            menu.addItem(&choose_item);
+            menu.addItem(&next_item);
+            menu.addItem(&library_item);
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
             menu.addItem(&pause_item);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             menu.addItem(&quit_item);
@@ -693,8 +927,34 @@ mod native {
             Ok(Self {
                 status_bar,
                 status_item,
-                _target: target,
+                target,
+                pause_item,
+                library_menu,
             })
+        }
+
+        fn plain_item(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
+            let title = NSString::from_str(title);
+            let key = NSString::from_str("");
+            unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &title,
+                    None,
+                    &key,
+                )
+            }
+        }
+
+        fn video_item(
+            mtm: MainThreadMarker,
+            title: &str,
+            index: usize,
+            target: &MenuTarget,
+        ) -> Retained<NSMenuItem> {
+            let item = Self::action_item(mtm, title, sel!(playLibraryVideo:), target);
+            item.setTag(index as isize);
+            item
         }
 
         fn action_item(
