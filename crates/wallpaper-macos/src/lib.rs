@@ -28,22 +28,27 @@ mod native {
         runtime::{AnyClass, AnyObject},
     };
     use objc2_app_kit::{
-        NSApplication, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStatusBar,
-        NSStatusItem,
+        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem,
+        NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem, NSWindow,
     };
     use objc2_av_foundation::{
-        AVMutableVideoComposition, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
-        AVURLAsset,
+        AVLayerVideoGravityResize, AVLayerVideoGravityResizeAspect,
+        AVLayerVideoGravityResizeAspectFill, AVMutableVideoComposition, AVPlayerItem,
+        AVPlayerLayer, AVPlayerLooper, AVQueuePlayer, AVURLAsset,
     };
+    use objc2_core_foundation::CGAffineTransform;
     use objc2_core_media::CMTime as AvCMTime;
     use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString, NSURL};
+    use objc2_quartz_core::CALayer;
     use std::{
         ffi::{CStr, CString, c_char, c_void},
         os::unix::ffi::OsStrExt,
         path::{Path, PathBuf},
         ptr,
     };
-    use wallpaper_core::{AppData, AppSettings, BackendError, TARGET_FPS, WallpaperConfig};
+    use wallpaper_core::{
+        AppData, AppSettings, BackendError, ScalingMode, TARGET_FPS, WallpaperConfig,
+    };
 
     const CG_WINDOW_LIST_ON_SCREEN_ABOVE_WINDOW: u32 = 1 << 1;
     const CG_WINDOW_LEVEL_DESKTOP_KEY: i32 = 2;
@@ -153,6 +158,12 @@ mod native {
         window_id: u32,
         display_id: u32,
         bounds: Rect,
+    }
+
+    struct WallpaperWindows {
+        windows: Vec<Retained<NSWindow>>,
+        displays: Vec<WallpaperDisplay>,
+        player_layers: Vec<Retained<AVPlayerLayer>>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -296,94 +307,7 @@ mod native {
         // is not an AVPlayerLooper initializer. Retain the looper through the event loop.
         let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &item) };
 
-        let screens: *mut AnyObject = unsafe { msg_send![class(c"NSScreen")?, screens] };
-        if screens.is_null() {
-            return Err(BackendError::new("NSScreen.screens returned nil"));
-        }
-        let screen_count: usize = unsafe { msg_send![screens, count] };
-        if screen_count == 0 {
-            return Err(BackendError::new("macOS reported no screens"));
-        }
-
-        let view_class = class(c"NSView")?;
-        let window_class = class(c"NSWindow")?;
-        let screen_number_key = ns_string(c"NSScreenNumber")?;
-        let desktop_window_level = unsafe { CGWindowLevelForKey(CG_WINDOW_LEVEL_DESKTOP_KEY) };
-        let gravity = ns_string(c"AVLayerVideoGravityResizeAspectFill")?;
-        let mut windows = Vec::with_capacity(screen_count);
-        let mut wallpaper_displays = Vec::with_capacity(screen_count);
-
-        for index in 0..screen_count {
-            let screen: *mut AnyObject = unsafe { msg_send![screens, objectAtIndex: index] };
-            let frame: Rect = unsafe { msg_send![screen, frame] };
-            let device_description: *mut AnyObject =
-                unsafe { msg_send![screen, deviceDescription] };
-            let display_number: *mut AnyObject =
-                unsafe { msg_send![device_description, objectForKey: screen_number_key] };
-            if device_description.is_null() || display_number.is_null() {
-                return Err(BackendError::new(
-                    "NSScreen.deviceDescription has no NSScreenNumber",
-                ));
-            }
-            let display_id: u32 = unsafe { msg_send![display_number, unsignedIntValue] };
-            let display_bounds = unsafe { CGDisplayBounds(display_id) };
-            let window_alloc: *mut AnyObject = unsafe { msg_send![window_class, alloc] };
-            let window = require_object(
-                unsafe {
-                    msg_send![window_alloc,
-                        initWithContentRect: frame,
-                        styleMask: 0usize,
-                        backing: 2usize,
-                        defer: false
-                    ]
-                },
-                "create desktop NSWindow",
-            )?;
-            unsafe {
-                let _: () = msg_send![window, setLevel: desktop_window_level as isize];
-                let _: () = msg_send![window, setIgnoresMouseEvents: true];
-                let _: () = msg_send![window, setCollectionBehavior: 17usize];
-                let _: () = msg_send![window, setOpaque: true];
-                let _: () = msg_send![window, setReleasedWhenClosed: false];
-            }
-
-            let view_alloc: *mut AnyObject = unsafe { msg_send![view_class, alloc] };
-            let view = require_object(
-                unsafe { msg_send![view_alloc, initWithFrame: frame] },
-                "create wallpaper NSView",
-            )?;
-            unsafe {
-                let _: () = msg_send![view, setWantsLayer: true];
-                let _: () = msg_send![view, setAutoresizingMask: 18usize];
-                let _: () = msg_send![window, setContentView: view];
-            }
-            let root_layer: *mut AnyObject = unsafe { msg_send![view, layer] };
-            if root_layer.is_null() {
-                return Err(BackendError::new("NSView did not create a backing layer"));
-            }
-
-            let player_layer = unsafe { AVPlayerLayer::playerLayerWithPlayer(Some(&player)) };
-            let player_layer_ptr = Retained::as_ptr(&player_layer).cast::<AnyObject>();
-            unsafe {
-                let _: () = msg_send![player_layer_ptr, setFrame: frame];
-                let _: () = msg_send![player_layer_ptr, setAutoresizingMask: 18usize];
-                let _: () = msg_send![player_layer_ptr, setVideoGravity: gravity];
-                let _: () = msg_send![root_layer, addSublayer: player_layer_ptr];
-                let _: () = msg_send![window, orderFrontRegardless];
-            }
-            let window_number: isize = unsafe { msg_send![window, windowNumber] };
-            if window_number < 0 {
-                return Err(BackendError::new(
-                    "desktop wallpaper window has no WindowServer window number",
-                ));
-            }
-            wallpaper_displays.push(WallpaperDisplay {
-                window_id: window_number as u32,
-                display_id,
-                bounds: display_bounds,
-            });
-            windows.push(window);
-        }
+        let wallpaper_windows = create_wallpaper_windows(&player, &config.settings)?;
 
         // Show the wallpaper and start its player before taking the initial power and
         // coverage snapshot, so an empty desktop is not mistaken for a blocker.
@@ -391,8 +315,9 @@ mod native {
 
         let mut runtime = Box::new(RuntimeState::new(
             Retained::as_ptr(&player).cast::<AnyObject>(),
-            windows.clone(),
-            wallpaper_displays,
+            wallpaper_windows.windows,
+            wallpaper_windows.displays,
+            wallpaper_windows.player_layers,
             looper,
             config.app_data.clone(),
             config.settings.clone(),
@@ -403,8 +328,10 @@ mod native {
             .app_data
             .library_videos()
             .map_err(|error| BackendError::new(format!("read wallpaper video library: {error}")))?;
-        let menu = MacMenu::new(main_thread, runtime_ptr, &library_videos)?;
+        let menu = MacMenu::new(main_thread, runtime_ptr, &library_videos, &config.settings)?;
         runtime.pause_menu_item = Retained::as_ptr(&menu.pause_item);
+        runtime.pause_battery_menu_item = Retained::as_ptr(&menu.pause_battery_item);
+        runtime.launch_login_menu_item = Retained::as_ptr(&menu.launch_login_item);
         runtime.library_menu = Retained::as_ptr(&menu.library_menu);
         runtime.menu_target = Retained::as_ptr(&menu.target);
         let _menu = menu;
@@ -425,14 +352,187 @@ mod native {
         }
         runtime.refresh();
         unsafe { msg_send![ns_app, run] }
-        drop(windows);
         drop(runtime);
         Ok(())
+    }
+
+    fn create_wallpaper_windows(
+        player: &AVQueuePlayer,
+        settings: &AppSettings,
+    ) -> Result<WallpaperWindows, BackendError> {
+        let screens: *mut AnyObject = unsafe { msg_send![class(c"NSScreen")?, screens] };
+        if screens.is_null() {
+            return Err(BackendError::new("NSScreen.screens returned nil"));
+        }
+        let screen_count: usize = unsafe { msg_send![screens, count] };
+        if screen_count == 0 {
+            return Err(BackendError::new("macOS reported no screens"));
+        }
+
+        let view_class = class(c"NSView")?;
+        let window_class = class(c"NSWindow")?;
+        let screen_number_key = ns_string(c"NSScreenNumber")?;
+        let desktop_window_level = unsafe { CGWindowLevelForKey(CG_WINDOW_LEVEL_DESKTOP_KEY) };
+        let mut windows = Vec::with_capacity(screen_count);
+        let mut displays = Vec::with_capacity(screen_count);
+        let mut player_layers = Vec::with_capacity(screen_count);
+
+        for index in 0..screen_count {
+            let screen: *mut AnyObject = unsafe { msg_send![screens, objectAtIndex: index] };
+            let frame: Rect = unsafe { msg_send![screen, frame] };
+            let device_description: *mut AnyObject =
+                unsafe { msg_send![screen, deviceDescription] };
+            if device_description.is_null() {
+                return Err(BackendError::new("NSScreen.deviceDescription returned nil"));
+            }
+            let display_number: *mut AnyObject =
+                unsafe { msg_send![device_description, objectForKey: screen_number_key] };
+            if display_number.is_null() {
+                return Err(BackendError::new(
+                    "NSScreen.deviceDescription has no NSScreenNumber",
+                ));
+            }
+            let display_id: u32 = unsafe { msg_send![display_number, unsignedIntValue] };
+            let display_bounds = unsafe { CGDisplayBounds(display_id) };
+
+            let window_alloc: *mut AnyObject = unsafe { msg_send![window_class, alloc] };
+            let window_ptr = require_object(
+                unsafe {
+                    msg_send![window_alloc,
+                        initWithContentRect: frame,
+                        styleMask: 0usize,
+                        backing: 2usize,
+                        defer: false
+                    ]
+                },
+                "create desktop NSWindow",
+            )?;
+            let window = unsafe { Retained::<NSWindow>::from_raw(window_ptr.cast()) }
+                .expect("NSWindow initializer returned a non-null object");
+            unsafe {
+                let _: () = msg_send![window_ptr, setLevel: desktop_window_level as isize];
+                let _: () = msg_send![window_ptr, setIgnoresMouseEvents: true];
+                let _: () = msg_send![window_ptr, setCollectionBehavior: 17usize];
+                let _: () = msg_send![window_ptr, setOpaque: true];
+                let _: () = msg_send![window_ptr, setReleasedWhenClosed: false];
+            }
+
+            let view_alloc: *mut AnyObject = unsafe { msg_send![view_class, alloc] };
+            let view = require_object(
+                unsafe { msg_send![view_alloc, initWithFrame: frame] },
+                "create wallpaper NSView",
+            )?;
+            unsafe {
+                let _: () = msg_send![view, setWantsLayer: true];
+                let _: () = msg_send![view, setAutoresizingMask: 18usize];
+                let _: () = msg_send![window_ptr, setContentView: view];
+            }
+            let root_layer: *mut AnyObject = unsafe { msg_send![view, layer] };
+            if root_layer.is_null() {
+                return Err(BackendError::new("NSView did not create a backing layer"));
+            }
+            // setContentView retains the view; balance initWithFrame's ownership here.
+            drop(
+                unsafe { Retained::<NSObject>::from_raw(view.cast()) }
+                    .expect("NSView initializer returned a non-null object"),
+            );
+
+            let player_layer = unsafe { AVPlayerLayer::playerLayerWithPlayer(Some(player)) };
+            unsafe { player_layer.setVideoGravity(scaling_gravity(settings.scaling)) };
+            let player_layer_ptr = Retained::as_ptr(&player_layer).cast::<AnyObject>();
+            let layer = unsafe { &*(player_layer_ptr.cast::<CALayer>()) };
+            layer.setAffineTransform(rotation_transform(settings.rotation_degrees));
+            unsafe {
+                let _: () = msg_send![player_layer_ptr, setFrame: frame];
+                let _: () = msg_send![player_layer_ptr, setAutoresizingMask: 18usize];
+                let _: () = msg_send![root_layer, addSublayer: player_layer_ptr];
+                let _: () = msg_send![window_ptr, orderFrontRegardless];
+            }
+            let window_number: isize = unsafe { msg_send![window_ptr, windowNumber] };
+            if window_number < 0 {
+                return Err(BackendError::new(
+                    "desktop wallpaper window has no WindowServer window number",
+                ));
+            }
+            displays.push(WallpaperDisplay {
+                window_id: window_number as u32,
+                display_id,
+                bounds: display_bounds,
+            });
+            windows.push(window);
+            player_layers.push(player_layer);
+        }
+
+        Ok(WallpaperWindows {
+            windows,
+            displays,
+            player_layers,
+        })
+    }
+
+    fn scaling_gravity(scaling: ScalingMode) -> &'static objc2_av_foundation::AVLayerVideoGravity {
+        unsafe {
+            match scaling {
+                ScalingMode::Fill => {
+                    AVLayerVideoGravityResizeAspectFill.expect("AVFoundation constant")
+                }
+                ScalingMode::Fit => AVLayerVideoGravityResizeAspect.expect("AVFoundation constant"),
+                ScalingMode::Stretch => AVLayerVideoGravityResize.expect("AVFoundation constant"),
+            }
+        }
+    }
+
+    fn rotation_transform(rotation_degrees: u16) -> CGAffineTransform {
+        let radians = f64::from(rotation_degrees % 360).to_radians();
+        let (sin, cos) = radians.sin_cos();
+        CGAffineTransform {
+            a: cos,
+            b: sin,
+            c: -sin,
+            d: cos,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    fn set_launch_agent(enabled: bool) -> std::io::Result<()> {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is not set"))?;
+        let agent_path = PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join("com.livewallpaper.engine.plist");
+        if !enabled {
+            return match std::fs::remove_file(agent_path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+
+        let executable = std::env::current_exe()?;
+        let executable = xml_escape(&executable.to_string_lossy());
+        let contents = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.livewallpaper.engine</string><key>ProgramArguments</key><array><string>{executable}</string></array><key>RunAtLoad</key><true/></dict></plist>\n"
+        );
+        let parent = agent_path.parent().expect("LaunchAgents path has a parent");
+        std::fs::create_dir_all(parent)?;
+        std::fs::write(agent_path, contents)
+    }
+
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
     }
 
     #[derive(Clone, Copy)]
     enum RuntimeEvent {
         Reevaluate,
+        ScreensChanged,
         Locked,
         Unlocked,
         Asleep,
@@ -443,14 +543,17 @@ mod native {
     struct RuntimeState {
         player: *const AnyObject,
         looper: Option<Retained<AVPlayerLooper>>,
-        windows: Vec<*mut AnyObject>,
+        windows: Vec<Retained<NSWindow>>,
         displays: Vec<WallpaperDisplay>,
+        player_layers: Vec<Retained<AVPlayerLayer>>,
         app_data: AppData,
         settings: AppSettings,
         current_video: PathBuf,
         library_menu: *const NSMenu,
         menu_target: *const MenuTarget,
         pause_menu_item: *const NSMenuItem,
+        pause_battery_menu_item: *const NSMenuItem,
+        launch_login_menu_item: *const NSMenuItem,
         observers: Vec<*mut AnyObject>,
         power_source: *const c_void,
         accessibility: AccessibilityWatch,
@@ -464,8 +567,9 @@ mod native {
     impl RuntimeState {
         fn new(
             player: *const AnyObject,
-            windows: Vec<*mut AnyObject>,
+            windows: Vec<Retained<NSWindow>>,
             displays: Vec<WallpaperDisplay>,
+            player_layers: Vec<Retained<AVPlayerLayer>>,
             looper: Retained<AVPlayerLooper>,
             app_data: AppData,
             settings: AppSettings,
@@ -476,12 +580,15 @@ mod native {
                 looper: Some(looper),
                 windows,
                 displays,
+                player_layers,
                 app_data,
                 settings,
                 current_video,
                 library_menu: ptr::null(),
                 menu_target: ptr::null(),
                 pause_menu_item: ptr::null(),
+                pause_battery_menu_item: ptr::null(),
+                launch_login_menu_item: ptr::null(),
                 observers: Vec::new(),
                 power_source: ptr::null(),
                 accessibility: AccessibilityWatch::new(),
@@ -500,6 +607,7 @@ mod native {
                 RuntimeEvent::Asleep => self.asleep = true,
                 RuntimeEvent::Awake => self.asleep = false,
                 RuntimeEvent::Reevaluate => {}
+                RuntimeEvent::ScreensChanged => self.rebuild_screens(),
                 RuntimeEvent::PlaybackItemEnded => {
                     let loop_count = self
                         .looper
@@ -524,7 +632,7 @@ mod native {
                 coverage: coverage_blocker_for_displays(&self.displays),
                 locked: self.locked,
                 asleep: self.asleep,
-                on_battery: on_battery_power(),
+                on_battery: self.settings.pause_on_battery && on_battery_power(),
                 low_power: low_power_mode_enabled(),
                 manual_paused: self.manual_paused,
             };
@@ -537,7 +645,7 @@ mod native {
                     eprintln!("wallpaper: paused; reasons: {}", current.describe());
                 } else if was_blocked && !is_blocked {
                     for window in &self.windows {
-                        let _: () = msg_send![*window, orderFrontRegardless];
+                        let _: () = msg_send![Retained::as_ptr(window), orderFrontRegardless];
                     }
                     let _: () = msg_send![self.player, play];
                     eprintln!("wallpaper: resumed; cleared: {}", previous.describe());
@@ -609,6 +717,95 @@ mod native {
                     "Pause"
                 });
                 unsafe { &*self.pause_menu_item }.setTitle(&title);
+            }
+        }
+
+        fn apply_visual_settings(&self) {
+            let gravity = scaling_gravity(self.settings.scaling);
+            let transform = rotation_transform(self.settings.rotation_degrees);
+            for player_layer in &self.player_layers {
+                unsafe { player_layer.setVideoGravity(gravity) };
+                let layer = unsafe { &*(Retained::as_ptr(player_layer).cast::<CALayer>()) };
+                layer.setAffineTransform(transform);
+            }
+        }
+
+        fn set_scaling(&mut self, scaling: ScalingMode) {
+            self.settings.scaling = scaling;
+            self.apply_visual_settings();
+            self.save_settings();
+        }
+
+        fn set_rotation(&mut self, degrees: u16) {
+            if !matches!(degrees, 0 | 90 | 180 | 270) {
+                return;
+            }
+            self.settings.rotation_degrees = degrees;
+            self.apply_visual_settings();
+            self.save_settings();
+        }
+
+        fn toggle_pause_on_battery(&mut self) {
+            self.settings.pause_on_battery = !self.settings.pause_on_battery;
+            if !self.pause_battery_menu_item.is_null() {
+                unsafe { &*self.pause_battery_menu_item }.setState(
+                    if self.settings.pause_on_battery {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    },
+                );
+            }
+            self.save_settings();
+            self.refresh();
+        }
+
+        fn toggle_launch_at_login(&mut self) {
+            let enabled = !self.settings.launch_at_login;
+            match set_launch_agent(enabled) {
+                Ok(()) => {
+                    self.settings.launch_at_login = enabled;
+                    if !self.launch_login_menu_item.is_null() {
+                        unsafe { &*self.launch_login_menu_item }.setState(if enabled {
+                            NSControlStateValueOn
+                        } else {
+                            NSControlStateValueOff
+                        });
+                    }
+                    self.save_settings();
+                    eprintln!(
+                        "wallpaper: launch at login {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                }
+                Err(error) => {
+                    eprintln!("wallpaper: change launch-at-login setting failed: {error}")
+                }
+            }
+        }
+
+        fn save_settings(&self) {
+            if let Err(error) = self.app_data.save_settings(&self.settings) {
+                eprintln!("wallpaper: save wallpaper settings failed: {error}");
+            }
+        }
+
+        fn rebuild_screens(&mut self) {
+            let player = unsafe { &*(self.player as *const AVQueuePlayer) };
+            match create_wallpaper_windows(player, &self.settings) {
+                Ok(new_windows) => {
+                    let old_windows = std::mem::replace(&mut self.windows, new_windows.windows);
+                    self.displays = new_windows.displays;
+                    self.player_layers = new_windows.player_layers;
+                    for window in old_windows {
+                        window.orderOut(None);
+                        window.close();
+                    }
+                    eprintln!("wallpaper: rebuilt desktop windows for monitor changes");
+                }
+                Err(error) => eprintln!(
+                    "wallpaper: rebuild desktop windows after monitor change failed: {error}"
+                ),
             }
         }
 
@@ -843,6 +1040,43 @@ mod native {
                 }
             }
 
+            #[unsafe(method(setScaling:))]
+            fn set_scaling(&self, sender: &AnyObject) {
+                let Some(runtime) = (unsafe { self.ivars().runtime.get().as_mut() }) else {
+                    return;
+                };
+                let item = unsafe { &*(sender as *const AnyObject as *const NSMenuItem) };
+                match item.tag() {
+                    0 => runtime.set_scaling(ScalingMode::Fill),
+                    1 => runtime.set_scaling(ScalingMode::Fit),
+                    2 => runtime.set_scaling(ScalingMode::Stretch),
+                    _ => {}
+                }
+            }
+
+            #[unsafe(method(setRotation:))]
+            fn set_rotation(&self, sender: &AnyObject) {
+                let Some(runtime) = (unsafe { self.ivars().runtime.get().as_mut() }) else {
+                    return;
+                };
+                let item = unsafe { &*(sender as *const AnyObject as *const NSMenuItem) };
+                runtime.set_rotation(item.tag().max(0) as u16);
+            }
+
+            #[unsafe(method(togglePauseOnBattery:))]
+            fn toggle_pause_on_battery(&self, _sender: &AnyObject) {
+                if let Some(runtime) = unsafe { self.ivars().runtime.get().as_mut() } {
+                    runtime.toggle_pause_on_battery();
+                }
+            }
+
+            #[unsafe(method(toggleLaunchAtLogin:))]
+            fn toggle_launch_at_login(&self, _sender: &AnyObject) {
+                if let Some(runtime) = unsafe { self.ivars().runtime.get().as_mut() } {
+                    runtime.toggle_launch_at_login();
+                }
+            }
+
             #[unsafe(method(quit:))]
             fn quit(&self, sender: &AnyObject) {
                 let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
@@ -865,6 +1099,8 @@ mod native {
         status_item: Retained<NSStatusItem>,
         target: Retained<MenuTarget>,
         pause_item: Retained<NSMenuItem>,
+        pause_battery_item: Retained<NSMenuItem>,
+        launch_login_item: Retained<NSMenuItem>,
         library_menu: Retained<NSMenu>,
     }
 
@@ -873,6 +1109,7 @@ mod native {
             mtm: MainThreadMarker,
             runtime: *mut RuntimeState,
             videos: &[PathBuf],
+            settings: &AppSettings,
         ) -> Result<Self, BackendError> {
             let target = MenuTarget::new(mtm, runtime);
             let status_bar = NSStatusBar::systemStatusBar();
@@ -914,12 +1151,83 @@ mod native {
             }
             let library_item = Self::plain_item(mtm, "Library");
             library_item.setSubmenu(Some(&library_menu));
+
+            let scaling_menu =
+                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Scaling"));
+            for (index, (title, scaling)) in [
+                ("Fill", ScalingMode::Fill),
+                ("Fit", ScalingMode::Fit),
+                ("Stretch", ScalingMode::Stretch),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let item = Self::tagged_action_item(
+                    mtm,
+                    title,
+                    sel!(setScaling:),
+                    index as isize,
+                    &target,
+                );
+                item.setState(if settings.scaling == scaling {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                scaling_menu.addItem(&item);
+            }
+            let scaling_item = Self::plain_item(mtm, "Scaling");
+            scaling_item.setSubmenu(Some(&scaling_menu));
+
+            let rotation_menu =
+                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Rotation"));
+            for degrees in [0u16, 90, 180, 270] {
+                let item = Self::tagged_action_item(
+                    mtm,
+                    &format!("{degrees}°"),
+                    sel!(setRotation:),
+                    degrees as isize,
+                    &target,
+                );
+                item.setState(if settings.rotation_degrees == degrees {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                rotation_menu.addItem(&item);
+            }
+            let rotation_item = Self::plain_item(mtm, "Rotation");
+            rotation_item.setSubmenu(Some(&rotation_menu));
+
+            let pause_battery_item = Self::action_item(
+                mtm,
+                "Pause on Battery",
+                sel!(togglePauseOnBattery:),
+                &target,
+            );
+            pause_battery_item.setState(if settings.pause_on_battery {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            let launch_login_item =
+                Self::action_item(mtm, "Launch at Login", sel!(toggleLaunchAtLogin:), &target);
+            launch_login_item.setState(if settings.launch_at_login {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+
             let quit_item = Self::action_item(mtm, "Quit", sel!(quit:), &target);
             menu.addItem(&choose_item);
             menu.addItem(&next_item);
             menu.addItem(&library_item);
+            menu.addItem(&scaling_item);
+            menu.addItem(&rotation_item);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             menu.addItem(&pause_item);
+            menu.addItem(&pause_battery_item);
+            menu.addItem(&launch_login_item);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             menu.addItem(&quit_item);
             status_item.setMenu(Some(&menu));
@@ -929,6 +1237,8 @@ mod native {
                 status_item,
                 target,
                 pause_item,
+                pause_battery_item,
+                launch_login_item,
                 library_menu,
             })
         }
@@ -954,6 +1264,18 @@ mod native {
         ) -> Retained<NSMenuItem> {
             let item = Self::action_item(mtm, title, sel!(playLibraryVideo:), target);
             item.setTag(index as isize);
+            item
+        }
+
+        fn tagged_action_item(
+            mtm: MainThreadMarker,
+            title: &str,
+            action: objc2::runtime::Sel,
+            tag: isize,
+            target: &MenuTarget,
+        ) -> Retained<NSMenuItem> {
+            let item = Self::action_item(mtm, title, action, target);
+            item.setTag(tag);
             item
         }
 
@@ -1182,6 +1504,14 @@ mod native {
             main_queue,
             runtime_ptr,
             RuntimeEvent::Reevaluate,
+            runtime,
+        )?;
+        add_notification(
+            default_center,
+            c"NSApplicationDidChangeScreenParametersNotification",
+            main_queue,
+            runtime_ptr,
+            RuntimeEvent::ScreensChanged,
             runtime,
         )?;
         add_notification(

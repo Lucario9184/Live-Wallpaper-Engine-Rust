@@ -1,10 +1,10 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
-use wallpaper_core::{AppData, AppSettings, BackendError, WallpaperConfig};
+use wallpaper_core::{AppData, AppSettings, BackendError, ScalingMode, WallpaperConfig};
 use windows::{
     Win32::{
         Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -22,11 +22,13 @@ use windows::{
         },
         Media::MediaFoundation::{
             CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
-            IMFMediaEngineClassFactory, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
-            MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_ERROR,
+            IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify,
+            IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
+            MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
             MF_MEDIA_ENGINE_EVENT_RESOURCELOST, MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR,
             MF_MEDIA_ENGINE_FORCEMUTE, MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_VERSION,
             MFCreateAttributes, MFCreateDXGIDeviceManager, MFSTARTUP_FULL, MFShutdown, MFStartup,
+            MFVideoNormalizedRect,
         },
         System::{
             Com::{
@@ -39,6 +41,7 @@ use windows::{
                 RegisterPowerSettingNotification, SYSTEM_POWER_STATUS,
                 UnregisterPowerSettingNotification,
             },
+            Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
             RemoteDesktop::{
                 NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
                 WTSUnRegisterSessionNotification,
@@ -68,17 +71,18 @@ use windows::{
                 IDI_APPLICATION, IsZoomed, LoadIconW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
                 MF_STRING, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
                 PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
-                PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-                SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-                TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-                WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU,
-                WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
-                WNDCLASSW,
+                PostThreadMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
+                SetForegroundWindow, SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+                WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_LBUTTONUP,
+                WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW,
             },
         },
     },
     core::{
-        BSTR, Error as WindowsError, IUnknown, PCWSTR, PWSTR, Result as WindowsResult, implement, w,
+        BSTR, Error as WindowsError, IUnknown, Interface, PCWSTR, PWSTR, Result as WindowsResult,
+        implement, w,
     },
 };
 
@@ -91,6 +95,15 @@ const TRAY_COMMAND_QUIT: usize = 1002;
 const TRAY_COMMAND_CHOOSE_VIDEO: usize = 1003;
 const TRAY_COMMAND_NEXT_VIDEO: usize = 1004;
 const TRAY_COMMAND_LIBRARY_BASE: usize = 2000;
+const TRAY_COMMAND_SCALE_FILL: usize = 1010;
+const TRAY_COMMAND_SCALE_FIT: usize = 1011;
+const TRAY_COMMAND_SCALE_STRETCH: usize = 1012;
+const TRAY_COMMAND_ROTATE_0: usize = 1020;
+const TRAY_COMMAND_ROTATE_90: usize = 1021;
+const TRAY_COMMAND_ROTATE_180: usize = 1022;
+const TRAY_COMMAND_ROTATE_270: usize = 1023;
+const TRAY_COMMAND_PAUSE_ON_BATTERY: usize = 1030;
+const TRAY_COMMAND_LAUNCH_AT_LOGIN: usize = 1031;
 const DISPLAY_STATE_OFF: u8 = 0;
 const BATTERY_POWER_SOURCE: u8 = 1;
 
@@ -100,6 +113,10 @@ static DISPLAY_ASLEEP: AtomicBool = AtomicBool::new(false);
 static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 static FOREGROUND_COVERS_WALLPAPER: AtomicBool = AtomicBool::new(false);
 static MANUAL_PAUSED: AtomicBool = AtomicBool::new(false);
+static PAUSE_ON_BATTERY: AtomicBool = AtomicBool::new(true);
+static PENDING_SETTING_ACTION: AtomicU32 = AtomicU32::new(0);
+static WALLPAPER_HWND: AtomicIsize = AtomicIsize::new(0);
+static MEDIA_METADATA_READY: AtomicBool = AtomicBool::new(false);
 static EVENT_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static APP_DATA: OnceLock<AppData> = OnceLock::new();
 static LIBRARY_MENU_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -107,6 +124,7 @@ static PENDING_VIDEO_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
     let _ = APP_DATA.set(config.app_data.clone());
+    PAUSE_ON_BATTERY.store(config.settings.pause_on_battery, Ordering::SeqCst);
     let _com = ComApartment::initialize()?;
     let _media_foundation = MediaFoundation::initialize()?;
 
@@ -114,6 +132,8 @@ pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
     // Keep the device alive alongside the manager and media engine for the entire loop.
     let _device = device;
     let (hwnd, _window) = create_wallpaper_window()?;
+    WALLPAPER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    WALLPAPER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     let _event_system = EventSystem::install()?;
 
     let callback: IMFMediaEngineNotify = EngineEvents.into();
@@ -548,7 +568,7 @@ fn reconcile_playback(
     initialized: &mut bool,
 ) -> Result<(), BackendError> {
     let should_pause = MANUAL_PAUSED.load(Ordering::SeqCst)
-        || ON_BATTERY.load(Ordering::SeqCst)
+        || (PAUSE_ON_BATTERY.load(Ordering::SeqCst) && ON_BATTERY.load(Ordering::SeqCst))
         || BATTERY_SAVER.load(Ordering::SeqCst)
         || DISPLAY_ASLEEP.load(Ordering::SeqCst)
         || SESSION_LOCKED.load(Ordering::SeqCst)
@@ -702,6 +722,30 @@ unsafe extern "system" fn power_event_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_DISPLAYCHANGE {
+        let wallpaper = HWND(WALLPAPER_HWND.load(Ordering::SeqCst) as *mut _);
+        let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if !wallpaper.0.is_null() && width > 0 && height > 0 {
+            if let Err(error) = unsafe {
+                SetWindowPos(
+                    wallpaper,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOACTIVATE,
+                )
+            } {
+                eprintln!(
+                    "wallpaper: resize desktop wallpaper after monitor change failed: {error}"
+                );
+            }
+            notify_state_change();
+        }
+        return LRESULT(0);
+    }
     if message == TRAY_CALLBACK_MESSAGE {
         if matches!(
             lparam.0 as u32,
@@ -773,6 +817,9 @@ fn show_tray_menu(hwnd: HWND) {
         }
     }
     let app_data = APP_DATA.get();
+    let settings = app_data
+        .and_then(|data| data.load_settings().ok())
+        .unwrap_or_default();
     let videos = app_data
         .and_then(|data| data.library_videos().ok())
         .unwrap_or_default();
@@ -807,6 +854,98 @@ fn show_tray_menu(hwnd: HWND) {
             {
                 eprintln!("wallpaper: add library video to tray menu failed: {error}");
                 menu_failed = true;
+            }
+        }
+    }
+    if !menu_failed {
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
+            .and_then(|()| AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Scaling")))
+            .map_err(|error| {
+                eprintln!("wallpaper: add scaling heading to tray menu failed: {error}");
+                menu_failed = true;
+            });
+        for (id, label, selected) in [
+            (
+                TRAY_COMMAND_SCALE_FILL,
+                "Fill",
+                settings.scaling == ScalingMode::Fill,
+            ),
+            (
+                TRAY_COMMAND_SCALE_FIT,
+                "Fit",
+                settings.scaling == ScalingMode::Fit,
+            ),
+            (
+                TRAY_COMMAND_SCALE_STRETCH,
+                "Stretch",
+                settings.scaling == ScalingMode::Stretch,
+            ),
+        ] {
+            if menu_failed {
+                break;
+            }
+            let label = format!("{} {label}", if selected { "*" } else { " " });
+            if let Err(error) = append_text_menu_item(menu, id, &label) {
+                eprintln!("wallpaper: add scaling choice to tray menu failed: {error}");
+                menu_failed = true;
+            }
+        }
+        if !menu_failed {
+            let _ = unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Rotation")) }.map_err(
+                |error| {
+                    eprintln!("wallpaper: add rotation heading to tray menu failed: {error}");
+                    menu_failed = true;
+                },
+            );
+        }
+        for (id, degrees) in [
+            (TRAY_COMMAND_ROTATE_0, 0),
+            (TRAY_COMMAND_ROTATE_90, 90),
+            (TRAY_COMMAND_ROTATE_180, 180),
+            (TRAY_COMMAND_ROTATE_270, 270),
+        ] {
+            if menu_failed {
+                break;
+            }
+            let label = format!(
+                "{} {degrees}°",
+                if settings.rotation_degrees == degrees {
+                    "*"
+                } else {
+                    " "
+                }
+            );
+            if let Err(error) = append_text_menu_item(menu, id, &label) {
+                eprintln!("wallpaper: add rotation choice to tray menu failed: {error}");
+                menu_failed = true;
+            }
+        }
+        if !menu_failed {
+            let pause_label = format!(
+                "Pause on battery: {}",
+                if settings.pause_on_battery {
+                    "On"
+                } else {
+                    "Off"
+                }
+            );
+            let launch_label = format!(
+                "Launch at login: {}",
+                if settings.launch_at_login {
+                    "On"
+                } else {
+                    "Off"
+                }
+            );
+            for (id, label) in [
+                (TRAY_COMMAND_PAUSE_ON_BATTERY, pause_label),
+                (TRAY_COMMAND_LAUNCH_AT_LOGIN, launch_label),
+            ] {
+                if let Err(error) = append_text_menu_item(menu, id, &label) {
+                    eprintln!("wallpaper: add tray setting failed: {error}");
+                    menu_failed = true;
+                    break;
+                }
             }
         }
     }
@@ -875,6 +1014,20 @@ fn show_tray_menu(hwnd: HWND) {
         notify_state_change();
     } else if selected == TRAY_COMMAND_QUIT {
         unsafe { PostQuitMessage(0) };
+    } else if matches!(
+        selected,
+        TRAY_COMMAND_SCALE_FILL
+            | TRAY_COMMAND_SCALE_FIT
+            | TRAY_COMMAND_SCALE_STRETCH
+            | TRAY_COMMAND_ROTATE_0
+            | TRAY_COMMAND_ROTATE_90
+            | TRAY_COMMAND_ROTATE_180
+            | TRAY_COMMAND_ROTATE_270
+            | TRAY_COMMAND_PAUSE_ON_BATTERY
+            | TRAY_COMMAND_LAUNCH_AT_LOGIN
+    ) {
+        PENDING_SETTING_ACTION.store(selected as u32, Ordering::SeqCst);
+        notify_state_change();
     }
 }
 
@@ -888,6 +1041,171 @@ fn append_text_menu_item(
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
     unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(wide.as_ptr())) }
+}
+
+fn apply_setting_menu_action(
+    engine: &IMFMediaEngine,
+    hwnd: HWND,
+    paused: &mut bool,
+    initialized: &mut bool,
+    app_data: &AppData,
+    settings: &mut AppSettings,
+    action: u32,
+) -> Result<(), BackendError> {
+    match action as usize {
+        TRAY_COMMAND_SCALE_FILL => settings.scaling = ScalingMode::Fill,
+        TRAY_COMMAND_SCALE_FIT => settings.scaling = ScalingMode::Fit,
+        TRAY_COMMAND_SCALE_STRETCH => settings.scaling = ScalingMode::Stretch,
+        TRAY_COMMAND_ROTATE_0 => settings.rotation_degrees = 0,
+        TRAY_COMMAND_ROTATE_90 => settings.rotation_degrees = 90,
+        TRAY_COMMAND_ROTATE_180 => settings.rotation_degrees = 180,
+        TRAY_COMMAND_ROTATE_270 => settings.rotation_degrees = 270,
+        TRAY_COMMAND_PAUSE_ON_BATTERY => {
+            settings.pause_on_battery = !settings.pause_on_battery;
+            PAUSE_ON_BATTERY.store(settings.pause_on_battery, Ordering::SeqCst);
+        }
+        TRAY_COMMAND_LAUNCH_AT_LOGIN => {
+            let enabled = !settings.launch_at_login;
+            set_windows_launch_at_login(enabled)?;
+            settings.launch_at_login = enabled;
+        }
+        _ => return Ok(()),
+    }
+
+    if action as usize == TRAY_COMMAND_ROTATE_0
+        || action as usize == TRAY_COMMAND_ROTATE_90
+        || action as usize == TRAY_COMMAND_ROTATE_180
+        || action as usize == TRAY_COMMAND_ROTATE_270
+    {
+        eprintln!(
+            "wallpaper: selected rotation saved, but Windows Media Engine does not expose a per-wallpaper rotation control; the video image is unchanged"
+        );
+    }
+    if let Err(error) = app_data.save_settings(settings) {
+        eprintln!("wallpaper: save wallpaper settings failed: {error}");
+    }
+    if matches!(
+        action as usize,
+        TRAY_COMMAND_SCALE_FILL | TRAY_COMMAND_SCALE_FIT | TRAY_COMMAND_SCALE_STRETCH
+    ) {
+        apply_windows_scaling(engine, hwnd, settings.scaling)?;
+    }
+    if action as usize == TRAY_COMMAND_PAUSE_ON_BATTERY {
+        reconcile_playback(engine, hwnd, paused, initialized)?;
+    }
+    Ok(())
+}
+
+fn apply_windows_scaling(
+    engine: &IMFMediaEngine,
+    _hwnd: HWND,
+    scaling: ScalingMode,
+) -> Result<(), BackendError> {
+    let media_engine_ex = engine
+        .cast::<IMFMediaEngineEx>()
+        .map_err(|error| logged("get Media Engine video controls", error))?;
+    let mut video_width = 0u32;
+    let mut video_height = 0u32;
+    unsafe {
+        engine
+            .GetNativeVideoSize(Some(&mut video_width), Some(&mut video_height))
+            .map_err(|error| logged("read native wallpaper video size", error))?;
+    }
+    let display_width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let display_height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    if video_width == 0 || video_height == 0 || display_width <= 0 || display_height <= 0 {
+        return Err(logged_message(
+            "apply Windows wallpaper scaling",
+            "video or virtual desktop dimensions are not available yet",
+        ));
+    }
+
+    let mut source = MFVideoNormalizedRect {
+        left: 0.0,
+        top: 0.0,
+        right: 1.0,
+        bottom: 1.0,
+    };
+    let mut destination = RECT {
+        left: 0,
+        top: 0,
+        right: display_width,
+        bottom: display_height,
+    };
+    let video_ratio = video_width as f64 / video_height as f64;
+    let display_ratio = display_width as f64 / display_height as f64;
+    match scaling {
+        ScalingMode::Fill if video_ratio > display_ratio => {
+            let visible_width = (display_ratio / video_ratio) as f32;
+            source.left = (1.0 - visible_width) / 2.0;
+            source.right = 1.0 - source.left;
+        }
+        ScalingMode::Fill if video_ratio < display_ratio => {
+            let visible_height = (video_ratio / display_ratio) as f32;
+            source.top = (1.0 - visible_height) / 2.0;
+            source.bottom = 1.0 - source.top;
+        }
+        ScalingMode::Fit if video_ratio > display_ratio => {
+            let fitted_height = (display_width as f64 / video_ratio).round() as i32;
+            destination.top = (display_height - fitted_height) / 2;
+            destination.bottom = destination.top + fitted_height;
+        }
+        ScalingMode::Fit if video_ratio < display_ratio => {
+            let fitted_width = (display_height as f64 * video_ratio).round() as i32;
+            destination.left = (display_width - fitted_width) / 2;
+            destination.right = destination.left + fitted_width;
+        }
+        ScalingMode::Fill | ScalingMode::Fit | ScalingMode::Stretch => {}
+    }
+    unsafe {
+        media_engine_ex
+            .UpdateVideoStream(Some(&source), Some(&destination), None)
+            .map_err(|error| logged("set Windows wallpaper scaling", error))?;
+    }
+    Ok(())
+}
+
+fn set_windows_launch_at_login(enabled: bool) -> Result<(), BackendError> {
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let value_name = w!("LiveWallpaperEngine");
+    if enabled {
+        let executable = std::env::current_exe().map_err(|error| {
+            logged_message(
+                "locate wallpaper executable for startup",
+                &error.to_string(),
+            )
+        })?;
+        let command = format!("\"{}\"", executable.to_string_lossy());
+        let wide = command
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let result = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                value_name,
+                REG_SZ.0,
+                Some(wide.as_ptr().cast()),
+                (wide.len() * std::mem::size_of::<u16>()) as u32,
+            )
+        };
+        if result.0 != 0 {
+            return Err(logged_message(
+                "enable launch at login",
+                &format!("Registry error {}", result.0),
+            ));
+        }
+    } else {
+        let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, value_name) };
+        if result.0 != 0 && result.0 != 2 {
+            return Err(logged_message(
+                "disable launch at login",
+                &format!("Registry error {}", result.0),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn queue_video_change(path: PathBuf) {
@@ -971,6 +1289,25 @@ fn message_loop(
             return Err(WindowsError::from_thread());
         }
         if message.message == STATE_CHANGE_MESSAGE {
+            let setting_action = PENDING_SETTING_ACTION.swap(0, Ordering::SeqCst);
+            if setting_action != 0 {
+                if let Err(error) = apply_setting_menu_action(
+                    engine,
+                    hwnd,
+                    paused,
+                    initialized,
+                    app_data,
+                    settings,
+                    setting_action,
+                ) {
+                    eprintln!("wallpaper: apply tray setting failed: {error}");
+                }
+            }
+            if MEDIA_METADATA_READY.swap(false, Ordering::SeqCst) {
+                if let Err(error) = apply_windows_scaling(engine, hwnd, settings.scaling) {
+                    eprintln!("wallpaper: apply wallpaper scaling failed: {error}");
+                }
+            }
             let pending_video = PENDING_VIDEO_PATH
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -1030,6 +1367,10 @@ struct EngineEvents;
 
 impl IMFMediaEngineNotify_Impl for EngineEvents_Impl {
     fn EventNotify(&self, event: u32, _param1: usize, param2: u32) -> WindowsResult<()> {
+        if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32 {
+            MEDIA_METADATA_READY.store(true, Ordering::SeqCst);
+            notify_state_change();
+        }
         if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32
             || event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0 as u32
             || event == MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR.0 as u32

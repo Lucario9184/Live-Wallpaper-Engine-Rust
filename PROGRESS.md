@@ -18,6 +18,7 @@
 - User-reported Mac verification: the wallpaper starts and works on the user's Mac. This result was not independently observed in this work session; runtime V2 state transitions remain unverified here.
 - V3 step 1: added native pause/resume and quit menus: a macOS menu bar status item and a Windows notification-area icon using native OS APIs. The macOS release build passes; menu runtime behavior and Windows compilation/runtime have not been verified.
 - V3 step 2: added platform-specific app-data folders, an MP4 library that imports chosen/command-line videos, a small dependency-free TOML settings file, and no-argument startup from the last valid saved video. Added macOS and Windows menu actions for choosing, advancing, and selecting library videos. Mac-host release build passes; Windows-specific code is not compiled here.
+- V3 step 3: added scaling and rotation controls, pause-on-battery and launch-at-login settings, and monitor-change handling. macOS applies scaling/rotation to each player layer and rebuilds desktop windows when screens change. Windows applies scaling to Media Engine output, updates the wallpaper bounds on display changes, and saves rotation selection; its native Media Engine path has no per-wallpaper rotation control, so the image itself does not rotate. Mac-host release build passes; Windows-specific code is not compiled here.
 - macOS release build: `cargo build --release -p wallpaper --offline` succeeds. This confirms compilation only.
 - V2 Windows: added WinEvent foreground/window hooks, WTS lock notifications, and registered AC/battery, Battery Saver, and display-state notifications. The intended response is to pause Media Foundation and hide the wallpaper HWND; the code is not Windows-compiled or runtime-tested here.
 - Attempted real-video run with a local 29.97-second MP4. The run created the looper and called `play()`, then exited because `NSScreen.screens` returned zero screens in this command environment. Looping is not confirmed.
@@ -25,7 +26,7 @@
 
 ## In progress
 
-- V3 step 3 in progress: add scaling, rotation, pause-on-battery, launch-at-login, and monitor-change handling.
+- V3 implementation steps are complete and committed. V3 runtime behavior still needs manual verification on supported Macs and Windows machines.
 
 - Verify the macOS observer behavior on macOS 13+ with a 1080p30 MP4 and Accessibility permission enabled.
 - Verify the Windows backend on Windows 10/11, including Windows 11 24H2, with a Windows Rust target installed.
@@ -33,7 +34,7 @@
 
 ## Next
 
-- V3 step 3: add scaling, rotation, pause-on-battery, launch-at-login, and monitor-change handling.
+- Manually verify V3 menus, playback switching, settings persistence, pause behavior, and monitor changes on macOS 13+ and Windows 10/11 (including Windows 11 24H2).
 - Stop after V3; do not start V4.
 
 ## Known bugs and limitations
@@ -42,6 +43,8 @@
 - Windows playback and all Windows UI remain untested on Windows 10/11.
 - The Windows tray implementation is present but was not compiled or run on Windows in this environment.
 - V3 menu actions and media switching have only been build-checked on the Mac host; this runner cannot display the macOS windows/menus because it reports no screens.
+- V3 scaling, rotation, login launch, and monitor-change behavior have only been build-checked on the Mac host. Windows rotation is a saved menu preference only; the Windows Media Engine presentation path does not rotate the image.
+- Launch-at-login entries start the app without arguments, which resolves the last used video from settings. On macOS, enabling the LaunchAgent writes the job for the next login; loading it immediately was not implemented or runtime-tested.
 - Windows cross-target compilation and Windows 10/11/24H2 runtime behavior have not been verified here.
 - Without Accessibility permission, workspace activation/deactivation, hide/unhide, termination, and Space notifications re-check coverage. A minimize or close within an app that stays active still needs Accessibility notification support; this limitation remains.
 - CPU/GPU/private-RAM targets have not been measured. The <80 MB private RAM, <2% of one CPU core, and <5% GPU figures are targets only.
@@ -53,7 +56,7 @@
 
 ## How to build
 
-From the repository root:
+From the repository root (pass an MP4 to choose/import it, or omit arguments to use the last saved library video):
 
 ```sh
 cargo fetch
