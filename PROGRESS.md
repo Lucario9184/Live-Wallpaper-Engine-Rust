@@ -11,13 +11,14 @@
 - V2 macOS: added AVFoundation composition output at 30 FPS without changing video playback speed.
 - V2 macOS: added event-driven checks for active Space/app changes, AX window movement/resize, screen sleep/wake, session lock/unlock, external power, and Low Power Mode. The player is paused and desktop windows are hidden while a blocker is active.
 - V2 macOS: the host `cargo build --offline --workspace` succeeds after these changes. This confirms compilation only; no playback or pause/resume behavior has been run.
+- V2 Windows: added WinEvent foreground/window hooks, WTS lock notifications, and registered power/display notifications. The intended response is to pause Media Foundation and hide the wallpaper HWND; the code is not Windows-compiled or runtime-tested here.
 - On this Apple Silicon Mac, `cargo build --offline --workspace` previously succeeded for the host target. This confirms compilation only; playback has not been run.
 
 ## In progress
 
-- V2 Windows: add event-driven pause/resume for foreground coverage, display sleep/wake, lock/unlock, and battery/battery-saver state.
-- V2 Windows: determine and document the available 30 FPS cap behavior; Media Engine has no documented direct cap in this integration.
-- Keep playback paused on battery and in battery saver/low power mode.
+- Verify the macOS observer behavior on macOS 13+ with a 1080p30 MP4 and Accessibility permission enabled.
+- Verify the Windows backend on Windows 10/11, including Windows 11 24H2, with a Windows Rust target installed.
+- Windows FPS capping is unresolved: the integrated Media Engine API exposes no direct maximum-frame-rate control.
 
 ## Next
 
@@ -35,6 +36,8 @@
 - AVFoundation and Media Foundation manage decoder selection; the current code requests native/D3D11 presentation but does not prove hardware decoding for every codec/device.
 - The Windows Media Engine integration does not currently expose a documented direct maximum-frame-rate control. Do not change playback speed to imitate an FPS cap or claim one without verification.
 - The macOS 30 FPS AVVideoComposition output cadence is compile-checked only; frame cadence and the composition's resource cost have not been measured.
+- Windows source has not been compiled because this environment has no Windows target standard library (`cargo check --target x86_64-pc-windows-msvc --offline` reports missing `std` and `core`). The host workspace build does not compile the Windows-only native module.
+- Windows Media Engine V2 currently pauses/resumes on events but has no 30 FPS cap. Its documented `MF_TOPOLOGY_PLAYBACK_FRAMERATE` setting describes monitor refresh for a topology, not a Media Engine playback cap.
 
 ## How to build
 

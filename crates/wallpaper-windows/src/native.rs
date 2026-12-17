@@ -1,8 +1,9 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use wallpaper_core::{BackendError, WallpaperConfig};
 use windows::{
     Win32::{
-        Foundation::{BOOL, HINSTANCE, HWND, LPARAM, WPARAM},
+        Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
@@ -13,6 +14,7 @@ use windows::{
                 D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
             },
             Dxgi::IDXGIAdapter,
+            Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
         },
         Media::MediaFoundation::{
             CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
@@ -28,19 +30,51 @@ use windows::{
                 CoUninitialize,
             },
             LibraryLoader::GetModuleHandleW,
+            Power::{
+                GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+                RegisterPowerSettingNotification, SYSTEM_POWER_STATUS,
+                UnregisterPowerSettingNotification,
+            },
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
+            SystemServices::{
+                GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS,
+            },
+            Threading::{GetCurrentProcessId, GetCurrentThreadId},
         },
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
-            FindWindowW, GetMessageW, GetSystemMetrics, HWND_BOTTOM, MSG, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW, SetWindowPos,
-            TranslateMessage, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
-            WS_VISIBLE,
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_STATECHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+                EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+                GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect,
+                GetWindowThreadProcessId, HWND_BOTTOM, IsZoomed, MSG, OBJID_WINDOW,
+                PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+                PBT_POWERSETTINGCHANGE, PostThreadMessageW, RegisterClassW, SW_HIDE,
+                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW, SetWindowPos,
+                ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+                WM_APP, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
+            },
         },
     },
     core::{BSTR, Error as WindowsError, IUnknown, Result as WindowsResult, implement, w},
 };
 
 const PROGMAN_SPAWN_WORKERW: u32 = 0x052C;
+const STATE_CHANGE_MESSAGE: u32 = WM_APP + 1;
+const DISPLAY_STATE_OFF: u8 = 0;
+const BATTERY_POWER_SOURCE: u8 = 1;
+
+static ON_BATTERY: AtomicBool = AtomicBool::new(false);
+static BATTERY_SAVER: AtomicBool = AtomicBool::new(false);
+static DISPLAY_ASLEEP: AtomicBool = AtomicBool::new(false);
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+static FOREGROUND_COVERS_WALLPAPER: AtomicBool = AtomicBool::new(false);
+static EVENT_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
     let _com = ComApartment::initialize()?;
@@ -50,6 +84,7 @@ pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
     // Keep the device alive alongside the manager and media engine for the entire loop.
     let _device = device;
     let (hwnd, _window) = create_wallpaper_window()?;
+    let _event_system = EventSystem::install()?;
 
     let callback: IMFMediaEngineNotify = EngineEvents.into();
     let mut attributes: Option<IMFAttributes> = None;
@@ -98,13 +133,14 @@ pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
         engine
             .SetMuted(config.muted)
             .map_err(|error| logged("mute Media Foundation playback", error))?;
-        engine
-            .Play()
-            .map_err(|error| logged("start Media Foundation playback", error))?;
     }
-    eprintln!("wallpaper: Windows Media Foundation playback started (D3D11 device attached)");
+    let mut paused = false;
+    let mut initialized = false;
+    reconcile_playback(&engine, hwnd, &mut paused, &mut initialized)?;
+    eprintln!("wallpaper: Windows Media Foundation playback ready (D3D11 device attached)");
 
-    message_loop().map_err(|error| logged("run wallpaper window message loop", error))?;
+    message_loop(&engine, hwnd, &mut paused, &mut initialized)
+        .map_err(|error| logged("run wallpaper window message loop", error))?;
     unsafe {
         engine
             .Shutdown()
@@ -168,7 +204,7 @@ fn create_d3d11_device()
 fn create_wallpaper_window() -> Result<(HWND, WallpaperWindow), BackendError> {
     let progman = unsafe { FindWindowW(w!("Progman"), None) }
         .map_err(|error| logged("find Progman desktop window", error))?;
-    if progman.0 == 0 {
+    if progman.0.is_null() {
         return Err(logged_message(
             "find Progman desktop window",
             "window was not found",
@@ -206,14 +242,14 @@ fn create_wallpaper_window() -> Result<(HWND, WallpaperWindow), BackendError> {
         )
     }
     .map_err(|error| logged("enumerate Progman/WorkerW desktop hosts", error))?;
-    if host.0 == 0 {
+    if host.0.is_null() {
         host =
             unsafe { FindWindowExW(Some(progman), None, w!("WorkerW"), None).unwrap_or_default() };
-        if host.0 != 0 {
+        if !host.0.is_null() {
             eprintln!("wallpaper: using the Windows 11 24H2 Progman child WorkerW fallback");
         }
     }
-    if host.0 == 0 {
+    if host.0.is_null() {
         eprintln!("wallpaper: no WorkerW found; attaching to Progman fallback");
         host = progman;
     }
@@ -268,15 +304,327 @@ fn create_wallpaper_window() -> Result<(HWND, WallpaperWindow), BackendError> {
     Ok((hwnd, WallpaperWindow(hwnd)))
 }
 
+struct EventSystem {
+    hwnd: HWND,
+    power_notifications: Vec<HPOWERNOTIFY>,
+    win_event_hooks: Vec<HWINEVENTHOOK>,
+    session_notifications_registered: bool,
+}
+
+impl EventSystem {
+    fn install() -> Result<Self, BackendError> {
+        EVENT_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+        let mut power_status = SYSTEM_POWER_STATUS::default();
+        if let Err(error) = unsafe { GetSystemPowerStatus(&mut power_status) } {
+            eprintln!("wallpaper: read initial Windows power state failed: {error}");
+            ON_BATTERY.store(true, Ordering::SeqCst);
+        } else {
+            ON_BATTERY.store(power_status.ACLineStatus != 1, Ordering::SeqCst);
+            BATTERY_SAVER.store(power_status.SystemStatusFlag != 0, Ordering::SeqCst);
+        }
+        DISPLAY_ASLEEP.store(false, Ordering::SeqCst);
+        SESSION_LOCKED.store(false, Ordering::SeqCst);
+        FOREGROUND_COVERS_WALLPAPER.store(foreground_window_covers_wallpaper(), Ordering::SeqCst);
+
+        let hwnd = create_power_event_window()?;
+        let mut events = Self {
+            hwnd,
+            power_notifications: Vec::new(),
+            win_event_hooks: Vec::new(),
+            session_notifications_registered: false,
+        };
+
+        unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
+            .map_err(|error| logged("register Windows lock/unlock notifications", error))?;
+        events.session_notifications_registered = true;
+
+        for setting in [
+            &GUID_ACDC_POWER_SOURCE,
+            &GUID_POWER_SAVING_STATUS,
+            &GUID_CONSOLE_DISPLAY_STATE,
+        ] {
+            let notification = unsafe {
+                RegisterPowerSettingNotification(
+                    HANDLE(hwnd.0),
+                    setting,
+                    windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            }
+            .map_err(|error| logged("register Windows power setting notification", error))?;
+            events.power_notifications.push(notification);
+        }
+
+        let event_ids = [
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_STATECHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+        ];
+        for event in event_ids {
+            let hook = unsafe {
+                SetWinEventHook(
+                    event,
+                    event,
+                    None,
+                    Some(window_event_callback),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if hook.0.is_null() {
+                return Err(logged_message(
+                    "register Windows foreground/window event hook",
+                    &format!("SetWinEventHook failed for event {event}"),
+                ));
+            }
+            events.win_event_hooks.push(hook);
+        }
+
+        eprintln!("wallpaper: Windows foreground, lock, display, and power events registered");
+        Ok(events)
+    }
+}
+
+impl Drop for EventSystem {
+    fn drop(&mut self) {
+        for hook in self.win_event_hooks.drain(..) {
+            if !unsafe { UnhookWinEvent(hook) }.as_bool() {
+                eprintln!("wallpaper: remove Windows foreground/window event hook failed");
+            }
+        }
+        for notification in self.power_notifications.drain(..) {
+            if let Err(error) = unsafe { UnregisterPowerSettingNotification(notification) } {
+                eprintln!("wallpaper: unregister Windows power notification failed: {error}");
+            }
+        }
+        if self.session_notifications_registered {
+            if let Err(error) = unsafe { WTSUnRegisterSessionNotification(self.hwnd) } {
+                eprintln!("wallpaper: unregister Windows session notification failed: {error}");
+            }
+        }
+        if let Err(error) = unsafe { DestroyWindow(self.hwnd) } {
+            eprintln!("wallpaper: destroy Windows power event window failed: {error}");
+        }
+    }
+}
+
+fn create_power_event_window() -> Result<HWND, BackendError> {
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|error| logged("get event window module handle", error))?;
+    let instance = HINSTANCE(module.0);
+    let window_class = WNDCLASSW {
+        lpfnWndProc: Some(power_event_window_proc),
+        hInstance: instance,
+        lpszClassName: w!("LiveWallpaperPowerEventWindow"),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0 {
+        return Err(logged(
+            "register Windows power event window class",
+            WindowsError::from_thread(),
+        ));
+    }
+    unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("LiveWallpaperPowerEventWindow"),
+            w!(""),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .map_err(|error| logged("create hidden Windows power event window", error))
+}
+
+fn reconcile_playback(
+    engine: &IMFMediaEngine,
+    hwnd: HWND,
+    paused: &mut bool,
+    initialized: &mut bool,
+) -> Result<(), BackendError> {
+    let should_pause = ON_BATTERY.load(Ordering::SeqCst)
+        || BATTERY_SAVER.load(Ordering::SeqCst)
+        || DISPLAY_ASLEEP.load(Ordering::SeqCst)
+        || SESSION_LOCKED.load(Ordering::SeqCst)
+        || FOREGROUND_COVERS_WALLPAPER.load(Ordering::SeqCst);
+    if *initialized && should_pause == *paused {
+        return Ok(());
+    }
+
+    if should_pause {
+        unsafe { engine.Pause() }
+            .map_err(|error| logged("pause Media Foundation playback", error))?;
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        eprintln!("wallpaper: paused for covered, locked, sleeping, or power-saving state");
+    } else {
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        unsafe { engine.Play() }
+            .map_err(|error| logged("resume Media Foundation playback", error))?;
+        eprintln!("wallpaper: resumed after V2 pause conditions cleared");
+    }
+    *paused = should_pause;
+    *initialized = true;
+    Ok(())
+}
+
+fn foreground_window_covers_wallpaper() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut process_id = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
+    if process_id == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+
+    let mut class_name = [0u16; 128];
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class_name) };
+    if class_len > 0 {
+        let class_name = String::from_utf16_lossy(&class_name[..class_len as usize]);
+        if class_name == "Progman" || class_name == "WorkerW" || class_name == "SHELLDLL_DefView" {
+            return false;
+        }
+    }
+    if unsafe { IsZoomed(hwnd) }.as_bool() {
+        return true;
+    }
+
+    let mut window_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut window_rect) }.is_err() {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if monitor.0.is_null() {
+        return false;
+    }
+    let mut monitor_info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
+        return false;
+    }
+    let screen = monitor_info.rcMonitor;
+    window_rect.left <= screen.left + 2
+        && window_rect.top <= screen.top + 2
+        && window_rect.right >= screen.right - 2
+        && window_rect.bottom >= screen.bottom - 2
+}
+
+fn set_flag(flag: &AtomicBool, value: bool) -> bool {
+    flag.swap(value, Ordering::SeqCst) != value
+}
+
+fn notify_state_change() {
+    let thread_id = EVENT_THREAD_ID.load(Ordering::SeqCst);
+    if thread_id != 0 {
+        if let Err(error) =
+            unsafe { PostThreadMessageW(thread_id, STATE_CHANGE_MESSAGE, WPARAM(0), LPARAM(0)) }
+        {
+            eprintln!("wallpaper: post V2 state update to Windows loop failed: {error}");
+        }
+    }
+}
+
+unsafe extern "system" fn window_event_callback(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object_id: i32,
+    child_id: i32,
+    _event_thread_id: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    if matches!(
+        event,
+        EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_STATECHANGE
+            | EVENT_OBJECT_LOCATIONCHANGE
+    ) && (object_id != OBJID_WINDOW.0 || child_id != 0)
+    {
+        return;
+    }
+    if set_flag(
+        &FOREGROUND_COVERS_WALLPAPER,
+        foreground_window_covers_wallpaper(),
+    ) {
+        notify_state_change();
+    }
+}
+
+unsafe extern "system" fn power_event_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_POWERBROADCAST {
+        let event = wparam.0 as u32;
+        let mut changed = false;
+        if event == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
+            let setting = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
+            if setting.DataLength > 0 {
+                let value = setting.Data[0];
+                if setting.PowerSetting == GUID_ACDC_POWER_SOURCE {
+                    changed |= set_flag(&ON_BATTERY, value == BATTERY_POWER_SOURCE || value == 2);
+                } else if setting.PowerSetting == GUID_POWER_SAVING_STATUS {
+                    changed |= set_flag(&BATTERY_SAVER, value != 0);
+                } else if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                    changed |= set_flag(&DISPLAY_ASLEEP, value == DISPLAY_STATE_OFF);
+                }
+            }
+        } else if event == PBT_APMSUSPEND {
+            changed |= set_flag(&DISPLAY_ASLEEP, true);
+        } else if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+            changed |= set_flag(&DISPLAY_ASLEEP, false);
+        }
+        if changed {
+            notify_state_change();
+        }
+        return LRESULT(1);
+    }
+    if message == WM_WTSSESSION_CHANGE {
+        let change = wparam.0 as u32;
+        let changed = if change == windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOCK {
+            set_flag(&SESSION_LOCKED, true)
+        } else if change == windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_UNLOCK {
+            set_flag(&SESSION_LOCKED, false)
+        } else {
+            false
+        };
+        if changed {
+            notify_state_change();
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
 unsafe extern "system" fn find_worker_behind_icons(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if lparam.0 == 0 {
         return BOOL(0);
     }
     let output = unsafe { &mut *(lparam.0 as *mut HWND) };
     let shell_view = unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None) };
-    if shell_view.is_ok_and(|window| window.0 != 0) {
+    if shell_view.is_ok_and(|window| !window.0.is_null()) {
         if let Ok(worker) = unsafe { FindWindowExW(None, Some(hwnd), w!("WorkerW"), None) } {
-            if worker.0 != 0 {
+            if !worker.0.is_null() {
                 *output = worker;
                 return BOOL(0);
             }
@@ -285,7 +633,12 @@ unsafe extern "system" fn find_worker_behind_icons(hwnd: HWND, lparam: LPARAM) -
     BOOL(1)
 }
 
-fn message_loop() -> WindowsResult<()> {
+fn message_loop(
+    engine: &IMFMediaEngine,
+    hwnd: HWND,
+    paused: &mut bool,
+    initialized: &mut bool,
+) -> WindowsResult<()> {
     let mut message = MSG::default();
     loop {
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
@@ -294,6 +647,12 @@ fn message_loop() -> WindowsResult<()> {
         }
         if result.0 < 0 {
             return Err(WindowsError::from_thread());
+        }
+        if message.message == STATE_CHANGE_MESSAGE {
+            if let Err(error) = reconcile_playback(engine, hwnd, paused, initialized) {
+                eprintln!("wallpaper: update V2 playback state failed: {error}");
+            }
+            continue;
         }
         unsafe {
             let _ = TranslateMessage(&message);
@@ -333,9 +692,9 @@ struct EngineEvents;
 
 impl IMFMediaEngineNotify_Impl for EngineEvents_Impl {
     fn EventNotify(&self, event: u32, _param1: usize, param2: u32) -> WindowsResult<()> {
-        if event == MF_MEDIA_ENGINE_EVENT_ERROR
-            || event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST
-            || event == MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR
+        if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32
+            || event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0 as u32
+            || event == MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR.0 as u32
         {
             eprintln!("wallpaper: Media Foundation playback event {event} (detail {param2})");
         }
