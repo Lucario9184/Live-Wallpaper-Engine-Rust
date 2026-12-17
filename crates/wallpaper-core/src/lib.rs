@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 
+/// V2's requested maximum composition/presentation cadence.
+pub const TARGET_FPS: u32 = 30;
+
 /// Platform-neutral inputs for a single looping wallpaper.
 #[derive(Debug, Clone)]
 pub struct WallpaperConfig {

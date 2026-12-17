@@ -7,11 +7,12 @@
 - V1: added the shared Rust workspace/backend trait and MP4-only command-line input.
 - V1: added macOS `AVQueuePlayer`/`AVPlayerLooper` playback in click-through desktop-level windows.
 - V1: added Windows Media Foundation playback using a D3D11 device and Progman/WorkerW host lookup fallbacks.
+- V2: added a shared 30 FPS target constant for native backends to use without changing playback speed.
 - On this Apple Silicon Mac, `cargo build --offline --workspace` previously succeeded for the host target. This confirms compilation only; playback has not been run.
 
 ## In progress
 
-- V2: add event-driven pause/resume for foreground coverage, display sleep/wake, lock/unlock, and power state; add an independent 30 FPS cap where the native playback API supports it.
+- V2: add event-driven pause/resume for foreground coverage, display sleep/wake, lock/unlock, and power state; apply an independent 30 FPS cap where the native playback API supports it.
 - Keep playback paused on battery and in battery saver/low power mode.
 
 ## Next
