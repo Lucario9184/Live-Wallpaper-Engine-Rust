@@ -10,13 +10,17 @@
 - V2: added a shared 30 FPS target constant for native backends to use without changing playback speed.
 - V2 macOS: added AVFoundation composition output at 30 FPS without changing video playback speed.
 - V2 macOS: added event-driven checks for active Space/app changes, AX window movement/resize, screen sleep/wake, session lock/unlock, external power, and Low Power Mode. The player is paused and desktop windows are hidden while a blocker is active.
-- V2 macOS: the host `cargo build --offline --workspace` succeeds after these changes. This confirms compilation only; no playback or pause/resume behavior has been run.
+- V2 macOS: the host `cargo build --offline --workspace` succeeds after these changes. This confirms compilation only; pause/resume behavior has not been run.
+- macOS looper repair: replaced the invalid `initWithPlayer:templateItem:` call with the typed `AVPlayerLooper::playerLooperWithPlayer_templateItem` factory. `RuntimeState` now owns the retained looper for the event-loop lifetime, starts the player after looper setup, and logs the first completed loop.
+- macOS selector audit: migrated AVFoundation asset, item, player, video-composition, player-layer, and looper calls to typed objc2 bindings. Checked the remaining manual AppKit, Foundation, and Core Animation selectors against the generated objc2 bindings; each selector is present in Apple's framework headers.
+- macOS release build: `cargo build --release -p wallpaper --offline` succeeds. This confirms compilation only.
 - V2 Windows: added WinEvent foreground/window hooks, WTS lock notifications, and registered AC/battery, Battery Saver, and display-state notifications. The intended response is to pause Media Foundation and hide the wallpaper HWND; the code is not Windows-compiled or runtime-tested here.
-- On this Apple Silicon Mac, `cargo build --offline --workspace` previously succeeded for the host target. This confirms compilation only; playback has not been run.
+- Attempted real-video run with a local 29.97-second MP4. The run created the looper and called `play()`, then exited because `NSScreen.screens` returned zero screens in this command environment. Looping is not confirmed.
 
 ## In progress
 
 - Verify the macOS observer behavior on macOS 13+ with a 1080p30 MP4 and Accessibility permission enabled.
+- Re-run the real MP4 in a display-attached macOS session and confirm the first loop before treating V1 playback as runtime-verified or continuing other V2 fixes.
 - Verify the Windows backend on Windows 10/11, including Windows 11 24H2, with a Windows Rust target installed.
 - Windows FPS capping is unresolved: the integrated Media Engine API exposes no direct maximum-frame-rate control.
 
@@ -29,7 +33,8 @@
 
 ## Known bugs and limitations
 
-- No MP4 was supplied, so playback has not been run on either platform.
+- macOS runtime playback and looping are unverified. Both `cargo run --release -p wallpaper -- <video>` and a launch in the GUI bootstrap domain exited before the event loop because the runner reported no screens; use a macOS session where `NSScreen.screens` returns the attached displays.
+- Windows playback has not been run on Windows 10/11.
 - Windows cross-target compilation and Windows 10/11/24H2 runtime behavior have not been verified here.
 - macOS resize/fullscreen event observation requires Accessibility permission. If it is unavailable, coverage is rechecked on app activation and Space changes but may not catch a resize that occurs while the same app stays active.
 - CPU/GPU/private-RAM targets have not been measured. The <80 MB private RAM, <2% of one CPU core, and <5% GPU figures are targets only.

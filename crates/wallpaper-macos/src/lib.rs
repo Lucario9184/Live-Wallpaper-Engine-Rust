@@ -20,10 +20,18 @@ impl WallpaperBackend for MacosBackend {
 mod native {
     use block2::RcBlock;
     use objc2::{
+        MainThreadMarker,
         encode::{Encode, Encoding},
         msg_send,
+        rc::Retained,
         runtime::{AnyClass, AnyObject},
     };
+    use objc2_av_foundation::{
+        AVMutableVideoComposition, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
+        AVURLAsset,
+    };
+    use objc2_core_media::CMTime as AvCMTime;
+    use objc2_foundation::{NSArray, NSURL};
     use std::{
         ffi::{CString, c_void},
         os::unix::ffi::OsStrExt,
@@ -40,10 +48,6 @@ mod native {
     unsafe extern "C" {}
     #[link(name = "Foundation", kind = "framework")]
     unsafe extern "C" {}
-    #[link(name = "CoreMedia", kind = "framework")]
-    unsafe extern "C" {
-        fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
-    }
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
@@ -138,27 +142,6 @@ mod native {
         );
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CMTime {
-        value: i64,
-        timescale: i32,
-        flags: u32,
-        epoch: i64,
-    }
-
-    unsafe impl Encode for CMTime {
-        const ENCODING: Encoding = Encoding::Struct(
-            "CMTime",
-            &[
-                Encoding::LongLong,
-                Encoding::Int,
-                Encoding::UInt,
-                Encoding::LongLong,
-            ],
-        );
-    }
-
     pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
         // Keep temporary Objective-C strings and convenience-factory results alive
         // for the entire native event loop.
@@ -182,52 +165,32 @@ mod native {
             let _: () = msg_send![ns_app, finishLaunching];
         }
 
+        let main_thread = MainThreadMarker::new()
+            .ok_or_else(|| BackendError::new("wallpaper setup must run on the main thread"))?;
         let video_url = file_url(&config.video_path)?;
-        let asset_class = class(c"AVURLAsset")?;
-        let asset_alloc: *mut AnyObject = unsafe { msg_send![asset_class, alloc] };
-        let asset = require_object(
-            unsafe {
-                msg_send![asset_alloc, initWithURL: &*video_url, options: std::ptr::null::<AnyObject>()]
-            },
-            "create AVURLAsset",
-        )?;
-        let item_class = class(c"AVPlayerItem")?;
-        let item_alloc: *mut AnyObject = unsafe { msg_send![item_class, alloc] };
-        let item = require_object(
-            unsafe { msg_send![item_alloc, initWithAsset: asset] },
-            "create AVPlayerItem",
-        )?;
+        let asset =
+            unsafe { AVURLAsset::URLAssetWithURL_options(&*video_url.cast::<NSURL>(), None) };
+        let item = unsafe { AVPlayerItem::playerItemWithAsset(&asset, main_thread) };
 
         // Constrain AVFoundation's composed output cadence without changing playback speed.
-        let composition_class = class(c"AVMutableVideoComposition")?;
-        let composition: *mut AnyObject =
-            unsafe { msg_send![composition_class, videoCompositionWithPropertiesOfAsset: asset] };
-        let composition = require_object(composition, "create capped video composition")?;
-        let frame_duration = unsafe { CMTimeMake(1, TARGET_FPS as i32) };
+        let composition =
+            unsafe { AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&asset) };
+        let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
         unsafe {
-            let _: () = msg_send![composition, setFrameDuration: frame_duration];
-            let _: () = msg_send![item, setVideoComposition: composition];
+            composition.setFrameDuration(frame_duration);
+            item.setVideoComposition(Some(&composition));
         }
 
-        let player_class = class(c"AVQueuePlayer")?;
-        let array_class = class(c"NSArray")?;
-        let items: *mut AnyObject = unsafe { msg_send![array_class, array] };
-        let player_alloc: *mut AnyObject = unsafe { msg_send![player_class, alloc] };
-        let player = require_object(
-            unsafe { msg_send![player_alloc, initWithItems: items] },
-            "create AVQueuePlayer",
-        )?;
+        let items = NSArray::<AVPlayerItem>::new();
+        let player = unsafe { AVQueuePlayer::queuePlayerWithItems(&items, main_thread) };
         unsafe {
-            let _: () = msg_send![player, setMuted: config.muted];
-            let _: () = msg_send![player, setPreventsDisplaySleepDuringVideoPlayback: false];
+            player.setMuted(config.muted);
+            player.setPreventsDisplaySleepDuringVideoPlayback(false);
         }
-
-        let looper_class = class(c"AVPlayerLooper")?;
-        let looper_alloc: *mut AnyObject = unsafe { msg_send![looper_class, alloc] };
-        let _looper = require_object(
-            unsafe { msg_send![looper_alloc, initWithPlayer: player, templateItem: item] },
-            "create AVPlayerLooper",
-        )?;
+        // The typed class method is the documented factory; initWithPlayer:templateItem:
+        // is not an AVPlayerLooper initializer. Retain the looper through the event loop.
+        let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &item) };
+        unsafe { player.play() };
 
         let screens: *mut AnyObject = unsafe { msg_send![class(c"NSScreen")?, screens] };
         if screens.is_null() {
@@ -238,7 +201,6 @@ mod native {
             return Err(BackendError::new("macOS reported no screens"));
         }
 
-        let layer_class = class(c"AVPlayerLayer")?;
         let view_class = class(c"NSView")?;
         let window_class = class(c"NSWindow")?;
         let gravity = ns_string(c"AVLayerVideoGravityResizeAspectFill")?;
@@ -282,22 +244,23 @@ mod native {
                 return Err(BackendError::new("NSView did not create a backing layer"));
             }
 
-            let layer_alloc: *mut AnyObject = unsafe { msg_send![layer_class, alloc] };
-            let player_layer = require_object(
-                unsafe { msg_send![layer_alloc, initWithPlayer: player] },
-                "create AVPlayerLayer",
-            )?;
+            let player_layer = unsafe { AVPlayerLayer::playerLayerWithPlayer(Some(&player)) };
+            let player_layer_ptr = Retained::as_ptr(&player_layer).cast::<AnyObject>();
             unsafe {
-                let _: () = msg_send![player_layer, setFrame: frame];
-                let _: () = msg_send![player_layer, setAutoresizingMask: 18usize];
-                let _: () = msg_send![player_layer, setVideoGravity: gravity];
-                let _: () = msg_send![root_layer, addSublayer: player_layer];
+                let _: () = msg_send![player_layer_ptr, setFrame: frame];
+                let _: () = msg_send![player_layer_ptr, setAutoresizingMask: 18usize];
+                let _: () = msg_send![player_layer_ptr, setVideoGravity: gravity];
+                let _: () = msg_send![root_layer, addSublayer: player_layer_ptr];
                 let _: () = msg_send![window, orderFrontRegardless];
             }
             windows.push(window);
         }
 
-        let mut runtime = Box::new(RuntimeState::new(player, windows.clone()));
+        let mut runtime = Box::new(RuntimeState::new(
+            Retained::as_ptr(&player).cast::<AnyObject>(),
+            windows.clone(),
+            looper,
+        ));
         let runtime_ptr = runtime.as_mut() as *mut RuntimeState;
         register_power_and_workspace_events(runtime_ptr, &mut runtime)?;
         let power_source = unsafe {
@@ -328,10 +291,12 @@ mod native {
         Unlocked,
         Asleep,
         Awake,
+        PlaybackItemEnded,
     }
 
     struct RuntimeState {
-        player: *mut AnyObject,
+        player: *const AnyObject,
+        looper: Retained<AVPlayerLooper>,
         windows: Vec<*mut AnyObject>,
         observers: Vec<*mut AnyObject>,
         power_source: *const c_void,
@@ -342,12 +307,18 @@ mod native {
         low_power: bool,
         covered: bool,
         paused: bool,
+        loop_confirmation_logged: bool,
     }
 
     impl RuntimeState {
-        fn new(player: *mut AnyObject, windows: Vec<*mut AnyObject>) -> Self {
+        fn new(
+            player: *const AnyObject,
+            windows: Vec<*mut AnyObject>,
+            looper: Retained<AVPlayerLooper>,
+        ) -> Self {
             Self {
                 player,
+                looper,
                 windows,
                 observers: Vec::new(),
                 power_source: ptr::null(),
@@ -358,6 +329,7 @@ mod native {
                 low_power: false,
                 covered: false,
                 paused: false,
+                loop_confirmation_logged: false,
             }
         }
 
@@ -368,6 +340,13 @@ mod native {
                 RuntimeEvent::Asleep => self.asleep = true,
                 RuntimeEvent::Awake => self.asleep = false,
                 RuntimeEvent::Reevaluate => {}
+                RuntimeEvent::PlaybackItemEnded => {
+                    let loop_count = unsafe { self.looper.loopCount() };
+                    if loop_count > 0 && !self.loop_confirmation_logged {
+                        self.loop_confirmation_logged = true;
+                        eprintln!("wallpaper: AVPlayerLooper confirmed looping (count: {loop_count})");
+                    }
+                }
             }
             self.refresh();
         }
@@ -676,6 +655,14 @@ mod native {
             main_queue,
             runtime_ptr,
             RuntimeEvent::Reevaluate,
+            runtime,
+        )?;
+        add_notification(
+            default_center,
+            c"AVPlayerItemDidPlayToEndTimeNotification",
+            main_queue,
+            runtime_ptr,
+            RuntimeEvent::PlaybackItemEnded,
             runtime,
         )?;
         if !distributed_center.is_null() {
