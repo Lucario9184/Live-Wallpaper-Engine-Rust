@@ -20,12 +20,15 @@
 - V3: tray and media library.
 - V4: packaging.
 
-Only implement V1 in this project session. Stop when V1 is complete. Do not start V2, V3, or V4.
+V1 is the existing baseline. The current authorized scope is V2 only: stop decoding and rendering when a foreground fullscreen/maximized window covers the wallpaper, the screen is locked or asleep, battery saver is enabled, or the computer is on battery; add a 30 FPS cap; and use OS events rather than polling. Stop after V2. Do not start V3 or V4.
 
 ## Engineering notes
 
 - Keep platform-specific APIs inside their backend crates. The core owns the backend trait and shared configuration/errors.
 - Prefer native media playback paths which leave decoding and presentation in hardware/system frameworks.
+- V2 must pause the native player and hide the wallpaper window while any pause condition is active, and resume only after all pause conditions clear.
+- Use OS notifications/hooks for V2 state changes. A one-time startup state read is acceptable; recurring polling is not.
+- Keep the 30 FPS cap independent of playback speed. If a platform playback API cannot enforce it, document the limitation rather than changing video speed or claiming the cap works.
 - Log failures with context, including desktop host attachment, device/media initialization, and playback setup.
 - Build and run what the current host permits. Windows runtime behavior requires a Windows 10/11 machine; macOS runtime behavior requires macOS 13+.
 - Do not claim RAM/CPU/GPU targets are met until measured during representative 1080p30 playback on each platform.
