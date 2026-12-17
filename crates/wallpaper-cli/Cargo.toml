@@ -1,0 +1,19 @@
+[package]
+name = "wallpaper"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wallpaper-core = { path = "../wallpaper-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wallpaper-macos = { path = "../wallpaper-macos" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wallpaper-windows = { path = "../wallpaper-windows" }
+
+[[bin]]
+name = "wallpaper"
+path = "src/main.rs"
