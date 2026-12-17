@@ -334,6 +334,16 @@ mod native {
         runtime.launch_login_menu_item = Retained::as_ptr(&menu.launch_login_item);
         runtime.library_menu = Retained::as_ptr(&menu.library_menu);
         runtime.menu_target = Retained::as_ptr(&menu.target);
+        runtime.scaling_menu_items = menu
+            .scaling_menu_items
+            .iter()
+            .map(Retained::as_ptr)
+            .collect();
+        runtime.rotation_menu_items = menu
+            .rotation_menu_items
+            .iter()
+            .map(Retained::as_ptr)
+            .collect();
         let _menu = menu;
         register_power_and_workspace_events(runtime_ptr, &mut runtime)?;
         let power_source = unsafe {
@@ -554,6 +564,8 @@ mod native {
         pause_menu_item: *const NSMenuItem,
         pause_battery_menu_item: *const NSMenuItem,
         launch_login_menu_item: *const NSMenuItem,
+        scaling_menu_items: Vec<*const NSMenuItem>,
+        rotation_menu_items: Vec<*const NSMenuItem>,
         observers: Vec<*mut AnyObject>,
         power_source: *const c_void,
         accessibility: AccessibilityWatch,
@@ -589,6 +601,8 @@ mod native {
                 pause_menu_item: ptr::null(),
                 pause_battery_menu_item: ptr::null(),
                 launch_login_menu_item: ptr::null(),
+                scaling_menu_items: Vec::new(),
+                rotation_menu_items: Vec::new(),
                 observers: Vec::new(),
                 power_source: ptr::null(),
                 accessibility: AccessibilityWatch::new(),
@@ -732,6 +746,7 @@ mod native {
 
         fn set_scaling(&mut self, scaling: ScalingMode) {
             self.settings.scaling = scaling;
+            self.update_visual_menu_states();
             self.apply_visual_settings();
             self.save_settings();
         }
@@ -741,8 +756,38 @@ mod native {
                 return;
             }
             self.settings.rotation_degrees = degrees;
+            self.update_visual_menu_states();
             self.apply_visual_settings();
             self.save_settings();
+        }
+
+        fn update_visual_menu_states(&self) {
+            let selected_scaling = match self.settings.scaling {
+                ScalingMode::Fill => 0,
+                ScalingMode::Fit => 1,
+                ScalingMode::Stretch => 2,
+            };
+            for (index, item) in self.scaling_menu_items.iter().enumerate() {
+                if !item.is_null() {
+                    unsafe { &**item }.setState(if index == selected_scaling {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                }
+            }
+            for (index, item) in self.rotation_menu_items.iter().enumerate() {
+                if !item.is_null() {
+                    let degrees = [0, 90, 180, 270].get(index).copied();
+                    unsafe { &**item }.setState(
+                        if degrees == Some(self.settings.rotation_degrees) {
+                            NSControlStateValueOn
+                        } else {
+                            NSControlStateValueOff
+                        },
+                    );
+                }
+            }
         }
 
         fn toggle_pause_on_battery(&mut self) {
@@ -1102,6 +1147,8 @@ mod native {
         pause_battery_item: Retained<NSMenuItem>,
         launch_login_item: Retained<NSMenuItem>,
         library_menu: Retained<NSMenu>,
+        scaling_menu_items: Vec<Retained<NSMenuItem>>,
+        rotation_menu_items: Vec<Retained<NSMenuItem>>,
     }
 
     impl MacMenu {
@@ -1154,6 +1201,7 @@ mod native {
 
             let scaling_menu =
                 NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Scaling"));
+            let mut scaling_menu_items = Vec::with_capacity(3);
             for (index, (title, scaling)) in [
                 ("Fill", ScalingMode::Fill),
                 ("Fit", ScalingMode::Fit),
@@ -1175,12 +1223,14 @@ mod native {
                     NSControlStateValueOff
                 });
                 scaling_menu.addItem(&item);
+                scaling_menu_items.push(item);
             }
             let scaling_item = Self::plain_item(mtm, "Scaling");
             scaling_item.setSubmenu(Some(&scaling_menu));
 
             let rotation_menu =
                 NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Rotation"));
+            let mut rotation_menu_items = Vec::with_capacity(4);
             for degrees in [0u16, 90, 180, 270] {
                 let item = Self::tagged_action_item(
                     mtm,
@@ -1195,6 +1245,7 @@ mod native {
                     NSControlStateValueOff
                 });
                 rotation_menu.addItem(&item);
+                rotation_menu_items.push(item);
             }
             let rotation_item = Self::plain_item(mtm, "Rotation");
             rotation_item.setSubmenu(Some(&rotation_menu));
@@ -1240,6 +1291,8 @@ mod native {
                 pause_battery_item,
                 launch_login_item,
                 library_menu,
+                scaling_menu_items,
+                rotation_menu_items,
             })
         }
 
