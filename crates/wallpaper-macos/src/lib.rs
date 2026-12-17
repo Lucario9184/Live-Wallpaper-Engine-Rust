@@ -33,12 +33,18 @@ mod native {
     use objc2_core_media::CMTime as AvCMTime;
     use objc2_foundation::{NSArray, NSURL};
     use std::{
-        ffi::{CString, c_void},
+        ffi::{CStr, CString, c_char, c_void},
         os::unix::ffi::OsStrExt,
         path::Path,
         ptr,
     };
     use wallpaper_core::{BackendError, TARGET_FPS, WallpaperConfig};
+
+    const CG_WINDOW_LIST_ON_SCREEN_ABOVE_WINDOW: u32 = 1 << 1;
+    const CG_WINDOW_LEVEL_DESKTOP_KEY: i32 = 2;
+    const CF_NUMBER_SINT32_TYPE: i32 = 3;
+    const CF_NUMBER_FLOAT64_TYPE: i32 = 6;
+    const MIN_VISIBLE_AREA_COVERAGE: f64 = 0.995;
 
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
@@ -51,18 +57,17 @@ mod native {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
-        fn CGGetActiveDisplayList(
-            max_displays: u32,
-            active_displays: *mut u32,
-            display_count: *mut u32,
-        ) -> i32;
         fn CGDisplayBounds(display: u32) -> Rect;
         fn CGRectMakeWithDictionaryRepresentation(
             dictionary: *const c_void,
             rect: *mut Rect,
         ) -> bool;
+        fn CGWindowLevelForKey(key: i32) -> i32;
         static kCGWindowBounds: *const c_void;
+        static kCGWindowAlpha: *const c_void;
+        static kCGWindowName: *const c_void;
         static kCGWindowOwnerPID: *const c_void;
+        static kCGWindowOwnerName: *const c_void;
         static kCGWindowLayer: *const c_void;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -76,7 +81,13 @@ mod native {
             encoding: u32,
         ) -> *const c_void;
         fn CFEqual(left: *const c_void, right: *const c_void) -> bool;
-        fn CFNumberGetValue(number: *const c_void, number_type: i32, value: *mut i32) -> bool;
+        fn CFNumberGetValue(number: *const c_void, number_type: i32, value: *mut c_void) -> bool;
+        fn CFStringGetCString(
+            string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
         fn CFRelease(value: *const c_void);
         fn CFRunLoopGetCurrent() -> *const c_void;
         fn CFRunLoopAddSource(run_loop: *const c_void, source: *const c_void, mode: *const c_void);
@@ -126,10 +137,94 @@ mod native {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     struct Rect {
         origin: [f64; 2],
         size: [f64; 2],
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct WallpaperDisplay {
+        window_id: u32,
+        display_id: u32,
+        bounds: Rect,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct CoveringWindow {
+        owner: String,
+        layer: i32,
+        bounds: Rect,
+        alpha: f64,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct CoverageBlocker {
+        display_id: u32,
+        coverage: f64,
+        windows: Vec<CoveringWindow>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct PauseConditions {
+        coverage: Option<CoverageBlocker>,
+        locked: bool,
+        asleep: bool,
+        on_battery: bool,
+        low_power: bool,
+    }
+
+    impl PauseConditions {
+        fn is_blocked(&self) -> bool {
+            self.coverage.is_some()
+                || self.locked
+                || self.asleep
+                || self.on_battery
+                || self.low_power
+        }
+
+        fn describe(&self) -> String {
+            let mut reasons = Vec::new();
+            if let Some(coverage) = &self.coverage {
+                let windows = coverage
+                    .windows
+                    .iter()
+                    .map(|window| {
+                        format!(
+                            "owner={:?}, layer={}, bounds={}, alpha={:.2}",
+                            window.owner,
+                            window.layer,
+                            format_rect(window.bounds),
+                            window.alpha
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                reasons.push(format!(
+                    "monitor {} covered {:.1}% of visible area by [{}]",
+                    coverage.display_id,
+                    coverage.coverage * 100.0,
+                    windows
+                ));
+            }
+            if self.locked {
+                reasons.push("session locked".to_string());
+            }
+            if self.asleep {
+                reasons.push("display asleep".to_string());
+            }
+            if self.on_battery {
+                reasons.push("on battery".to_string());
+            }
+            if self.low_power {
+                reasons.push("Low Power Mode enabled".to_string());
+            }
+            if reasons.is_empty() {
+                "no pause conditions".to_string()
+            } else {
+                reasons.join("; ")
+            }
+        }
     }
 
     unsafe impl Encode for Rect {
@@ -190,7 +285,6 @@ mod native {
         // The typed class method is the documented factory; initWithPlayer:templateItem:
         // is not an AVPlayerLooper initializer. Retain the looper through the event loop.
         let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &item) };
-        unsafe { player.play() };
 
         let screens: *mut AnyObject = unsafe { msg_send![class(c"NSScreen")?, screens] };
         if screens.is_null() {
@@ -203,12 +297,26 @@ mod native {
 
         let view_class = class(c"NSView")?;
         let window_class = class(c"NSWindow")?;
+        let screen_number_key = ns_string(c"NSScreenNumber")?;
+        let desktop_window_level = unsafe { CGWindowLevelForKey(CG_WINDOW_LEVEL_DESKTOP_KEY) };
         let gravity = ns_string(c"AVLayerVideoGravityResizeAspectFill")?;
         let mut windows = Vec::with_capacity(screen_count);
+        let mut wallpaper_displays = Vec::with_capacity(screen_count);
 
         for index in 0..screen_count {
             let screen: *mut AnyObject = unsafe { msg_send![screens, objectAtIndex: index] };
             let frame: Rect = unsafe { msg_send![screen, frame] };
+            let device_description: *mut AnyObject =
+                unsafe { msg_send![screen, deviceDescription] };
+            let display_number: *mut AnyObject =
+                unsafe { msg_send![device_description, objectForKey: screen_number_key] };
+            if device_description.is_null() || display_number.is_null() {
+                return Err(BackendError::new(
+                    "NSScreen.deviceDescription has no NSScreenNumber",
+                ));
+            }
+            let display_id: u32 = unsafe { msg_send![display_number, unsignedIntValue] };
+            let display_bounds = unsafe { CGDisplayBounds(display_id) };
             let window_alloc: *mut AnyObject = unsafe { msg_send![window_class, alloc] };
             let window = require_object(
                 unsafe {
@@ -222,7 +330,7 @@ mod native {
                 "create desktop NSWindow",
             )?;
             unsafe {
-                let _: () = msg_send![window, setLevel: 0i64];
+                let _: () = msg_send![window, setLevel: desktop_window_level as isize];
                 let _: () = msg_send![window, setIgnoresMouseEvents: true];
                 let _: () = msg_send![window, setCollectionBehavior: 17usize];
                 let _: () = msg_send![window, setOpaque: true];
@@ -253,12 +361,28 @@ mod native {
                 let _: () = msg_send![root_layer, addSublayer: player_layer_ptr];
                 let _: () = msg_send![window, orderFrontRegardless];
             }
+            let window_number: isize = unsafe { msg_send![window, windowNumber] };
+            if window_number < 0 {
+                return Err(BackendError::new(
+                    "desktop wallpaper window has no WindowServer window number",
+                ));
+            }
+            wallpaper_displays.push(WallpaperDisplay {
+                window_id: window_number as u32,
+                display_id,
+                bounds: display_bounds,
+            });
             windows.push(window);
         }
+
+        // Show the wallpaper and start its player before taking the initial power and
+        // coverage snapshot, so an empty desktop is not mistaken for a blocker.
+        unsafe { player.play() };
 
         let mut runtime = Box::new(RuntimeState::new(
             Retained::as_ptr(&player).cast::<AnyObject>(),
             windows.clone(),
+            wallpaper_displays,
             looper,
         ));
         let runtime_ptr = runtime.as_mut() as *mut RuntimeState;
@@ -298,15 +422,13 @@ mod native {
         player: *const AnyObject,
         looper: Retained<AVPlayerLooper>,
         windows: Vec<*mut AnyObject>,
+        displays: Vec<WallpaperDisplay>,
         observers: Vec<*mut AnyObject>,
         power_source: *const c_void,
         accessibility: AccessibilityWatch,
         locked: bool,
         asleep: bool,
-        on_battery: bool,
-        low_power: bool,
-        covered: bool,
-        paused: bool,
+        conditions: PauseConditions,
         loop_confirmation_logged: bool,
     }
 
@@ -314,21 +436,20 @@ mod native {
         fn new(
             player: *const AnyObject,
             windows: Vec<*mut AnyObject>,
+            displays: Vec<WallpaperDisplay>,
             looper: Retained<AVPlayerLooper>,
         ) -> Self {
             Self {
                 player,
                 looper,
                 windows,
+                displays,
                 observers: Vec::new(),
                 power_source: ptr::null(),
                 accessibility: AccessibilityWatch::new(),
                 locked: false,
                 asleep: false,
-                on_battery: false,
-                low_power: false,
-                covered: false,
-                paused: false,
+                conditions: PauseConditions::default(),
                 loop_confirmation_logged: false,
             }
         }
@@ -344,7 +465,9 @@ mod native {
                     let loop_count = unsafe { self.looper.loopCount() };
                     if loop_count > 0 && !self.loop_confirmation_logged {
                         self.loop_confirmation_logged = true;
-                        eprintln!("wallpaper: AVPlayerLooper confirmed looping (count: {loop_count})");
+                        eprintln!(
+                            "wallpaper: AVPlayerLooper confirmed looping (count: {loop_count})"
+                        );
                     }
                 }
             }
@@ -353,31 +476,32 @@ mod native {
 
         fn refresh(&mut self) {
             self.ensure_accessibility_watch();
-            self.on_battery = on_battery_power();
-            self.low_power = low_power_mode_enabled();
-            self.covered = frontmost_window_covers_display();
-            let should_pause =
-                self.locked || self.asleep || self.on_battery || self.low_power || self.covered;
-            if should_pause == self.paused {
-                return;
-            }
-
-            self.paused = should_pause;
+            let previous = self.conditions.clone();
+            let current = PauseConditions {
+                coverage: coverage_blocker_for_displays(&self.displays),
+                locked: self.locked,
+                asleep: self.asleep,
+                on_battery: on_battery_power(),
+                low_power: low_power_mode_enabled(),
+            };
+            let was_blocked = previous.is_blocked();
+            let is_blocked = current.is_blocked();
+            self.conditions = current.clone();
             unsafe {
-                if should_pause {
+                if !was_blocked && is_blocked {
                     let _: () = msg_send![self.player, pause];
-                    for window in &self.windows {
-                        let _: () = msg_send![*window, orderOut: ptr::null_mut::<AnyObject>()];
-                    }
-                    eprintln!(
-                        "wallpaper: paused for covered, locked, sleeping, or power-saving state"
-                    );
-                } else {
+                    eprintln!("wallpaper: paused; reasons: {}", current.describe());
+                } else if was_blocked && !is_blocked {
                     for window in &self.windows {
                         let _: () = msg_send![*window, orderFrontRegardless];
                     }
                     let _: () = msg_send![self.player, play];
-                    eprintln!("wallpaper: resumed after V2 pause conditions cleared");
+                    eprintln!("wallpaper: resumed; cleared: {}", previous.describe());
+                } else if was_blocked && current != previous {
+                    eprintln!(
+                        "wallpaper: pause conditions changed; active reasons: {}",
+                        current.describe()
+                    );
                 }
             }
         }
@@ -392,7 +516,7 @@ mod native {
             if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
                 if pid > 0 && !self.accessibility.permission_warning_logged {
                     eprintln!(
-                        "wallpaper: Accessibility permission is required for window resize/fullscreen events; coverage changes will be detected on app and Space changes"
+                        "wallpaper: Accessibility permission is needed for focused-window minimize/close events; app activation, deactivation, hide, termination, and Space events remain available"
                     );
                     self.accessibility.permission_warning_logged = true;
                 }
@@ -426,6 +550,8 @@ mod native {
             let runtime_ptr = self as *mut RuntimeState;
             self.accessibility
                 .register(application, c"AXFocusedWindowChanged", runtime_ptr);
+            self.accessibility
+                .register(application, c"AXWindowCreated", runtime_ptr);
             self.update_focused_accessibility_window();
         }
 
@@ -464,6 +590,7 @@ mod native {
                 c"AXWindowMiniaturized",
                 c"AXWindowDeminiaturized",
                 c"AXFullScreenChanged",
+                c"AXUIElementDestroyed",
             ] {
                 self.accessibility
                     .register(focused_window, notification, runtime_ptr);
@@ -625,6 +752,21 @@ mod native {
             RuntimeEvent::Reevaluate,
             runtime,
         )?;
+        for notification in [
+            c"NSWorkspaceDidDeactivateApplicationNotification",
+            c"NSWorkspaceDidTerminateApplicationNotification",
+            c"NSWorkspaceDidHideApplicationNotification",
+            c"NSWorkspaceDidUnhideApplicationNotification",
+        ] {
+            add_notification(
+                workspace_center,
+                notification,
+                main_queue,
+                runtime_ptr,
+                RuntimeEvent::Reevaluate,
+                runtime,
+            )?;
+        }
         add_notification(
             workspace_center,
             c"NSWorkspaceActiveSpaceDidChangeNotification",
@@ -756,80 +898,278 @@ mod native {
         }
     }
 
-    fn frontmost_window_covers_display() -> bool {
-        unsafe {
-            let pid = frontmost_application_pid();
-            let process_id = std::process::id() as i32;
-            if pid <= 0 || pid == process_id {
-                return false;
+    fn coverage_blocker_for_displays(displays: &[WallpaperDisplay]) -> Option<CoverageBlocker> {
+        let own_pid = std::process::id() as i32;
+        for display in displays {
+            // The list is ordered front-to-back and excludes windows below this wallpaper
+            // window, so desktop icons and background windows cannot be mistaken for blockers.
+            let window_list = unsafe {
+                CGWindowListCopyWindowInfo(CG_WINDOW_LIST_ON_SCREEN_ABOVE_WINDOW, display.window_id)
+            };
+            if window_list.is_null() {
+                eprintln!(
+                    "wallpaper: could not list windows above wallpaper on monitor {}",
+                    display.display_id
+                );
+                continue;
             }
 
-            let windows = CGWindowListCopyWindowInfo(1 | 16, 0);
-            if windows.is_null() {
-                return false;
-            }
-            let mut display_ids = [0u32; 32];
-            let mut display_count = 0u32;
-            let display_error = CGGetActiveDisplayList(
-                display_ids.len() as u32,
-                display_ids.as_mut_ptr(),
-                &mut display_count,
-            );
-            if display_error != 0 {
-                CFRelease(windows);
-                eprintln!("wallpaper: could not enumerate displays for coverage state");
-                return false;
-            }
-
-            let mut covered = false;
-            for index in 0..CFArrayGetCount(windows) {
-                let info = CFArrayGetValueAtIndex(windows, index);
+            let mut visible_windows = Vec::new();
+            let mut chrome_rectangles = Vec::new();
+            let mut blockers = Vec::new();
+            for index in 0..unsafe { CFArrayGetCount(window_list) } {
+                let info = unsafe { CFArrayGetValueAtIndex(window_list, index) };
                 if info.is_null() {
                     continue;
                 }
-                let owner = CFDictionaryGetValue(info, kCGWindowOwnerPID);
-                let layer = CFDictionaryGetValue(info, kCGWindowLayer);
-                let bounds_value = CFDictionaryGetValue(info, kCGWindowBounds);
-                let mut owner_pid = 0i32;
-                let mut window_layer = -1i32;
-                if owner.is_null()
-                    || layer.is_null()
-                    || bounds_value.is_null()
-                    || !CFNumberGetValue(owner, 3, &mut owner_pid)
-                    || !CFNumberGetValue(layer, 3, &mut window_layer)
-                    || owner_pid != pid
-                    || window_layer != 0
-                {
+                let owner_pid_value = unsafe { CFDictionaryGetValue(info, kCGWindowOwnerPID) };
+                let layer_value = unsafe { CFDictionaryGetValue(info, kCGWindowLayer) };
+                let alpha_value = unsafe { CFDictionaryGetValue(info, kCGWindowAlpha) };
+                let bounds_value = unsafe { CFDictionaryGetValue(info, kCGWindowBounds) };
+                let owner_value = unsafe { CFDictionaryGetValue(info, kCGWindowOwnerName) };
+                let name_value = unsafe { CFDictionaryGetValue(info, kCGWindowName) };
+                let (Some(owner_pid), Some(layer), Some(bounds)) = (
+                    cf_number_i32(owner_pid_value),
+                    cf_number_i32(layer_value),
+                    cf_rect(bounds_value),
+                ) else {
                     continue;
-                }
-                let mut bounds = Rect {
-                    origin: [0.0; 2],
-                    size: [0.0; 2],
                 };
-                if !CGRectMakeWithDictionaryRepresentation(bounds_value, &mut bounds) {
+                if owner_pid == own_pid {
                     continue;
                 }
-                for display_id in display_ids.iter().take(display_count as usize) {
-                    let screen = CGDisplayBounds(*display_id);
-                    let full_width = bounds.origin[0] <= screen.origin[0] + screen.size[0] * 0.04
-                        && bounds.origin[0] + bounds.size[0]
-                            >= screen.origin[0] + screen.size[0] * 0.96;
-                    let maximized_height = bounds.origin[1]
-                        <= screen.origin[1] + screen.size[1] * 0.08
-                        && bounds.origin[1] + bounds.size[1]
-                            >= screen.origin[1] + screen.size[1] * 0.88;
-                    if full_width && maximized_height {
-                        covered = true;
-                        break;
-                    }
+
+                let owner = cf_string_to_string(owner_value);
+                let name = cf_string_to_string(name_value);
+                if is_desktop_window(&owner, &name, bounds, display.bounds) {
+                    continue;
                 }
-                if covered {
-                    break;
+                let Some(clipped_bounds) = rect_intersection(bounds, display.bounds) else {
+                    continue;
+                };
+
+                if is_display_chrome_window(&owner, &name, bounds, display.bounds) {
+                    chrome_rectangles.push(clipped_bounds);
+                    continue;
+                }
+                if is_system_window_owner(&owner) || layer != 0 {
+                    continue;
+                }
+                let Some(alpha) = cf_number_f64(alpha_value) else {
+                    continue;
+                };
+                if alpha < 0.98 {
+                    continue;
+                }
+
+                visible_windows.push(clipped_bounds);
+                blockers.push(CoveringWindow {
+                    owner,
+                    layer,
+                    bounds,
+                    alpha,
+                });
+            }
+            unsafe { CFRelease(window_list) };
+
+            let display_area = rect_area(display.bounds);
+            let chrome_area = union_area(&chrome_rectangles);
+            let visible_area = (display_area - chrome_area).max(0.0);
+            if visible_area <= 0.0 {
+                continue;
+            }
+
+            let covered_area = union_area(&visible_windows);
+            let covered_chrome_area = union_area(
+                &visible_windows
+                    .iter()
+                    .flat_map(|window| {
+                        chrome_rectangles
+                            .iter()
+                            .filter_map(|chrome| rect_intersection(*window, *chrome))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let coverage =
+                ((covered_area - covered_chrome_area).max(0.0) / visible_area).clamp(0.0, 1.0);
+            if coverage >= MIN_VISIBLE_AREA_COVERAGE {
+                return Some(CoverageBlocker {
+                    display_id: display.display_id,
+                    coverage,
+                    windows: blockers,
+                });
+            }
+        }
+        None
+    }
+
+    fn cf_number_i32(value: *const c_void) -> Option<i32> {
+        if value.is_null() {
+            return None;
+        }
+        let mut number = 0i32;
+        unsafe {
+            CFNumberGetValue(
+                value,
+                CF_NUMBER_SINT32_TYPE,
+                (&mut number as *mut i32).cast(),
+            )
+        }
+        .then_some(number)
+    }
+
+    fn cf_number_f64(value: *const c_void) -> Option<f64> {
+        if value.is_null() {
+            return None;
+        }
+        let mut number = 0.0f64;
+        unsafe {
+            CFNumberGetValue(
+                value,
+                CF_NUMBER_FLOAT64_TYPE,
+                (&mut number as *mut f64).cast(),
+            )
+        }
+        .then_some(number)
+    }
+
+    fn cf_rect(value: *const c_void) -> Option<Rect> {
+        if value.is_null() {
+            return None;
+        }
+        let mut bounds = Rect {
+            origin: [0.0; 2],
+            size: [0.0; 2],
+        };
+        unsafe { CGRectMakeWithDictionaryRepresentation(value, &mut bounds) }.then_some(bounds)
+    }
+
+    fn cf_string_to_string(value: *const c_void) -> String {
+        if value.is_null() {
+            return "<unknown>".to_string();
+        }
+        let mut buffer = [0 as c_char; 512];
+        let success = unsafe {
+            CFStringGetCString(
+                value,
+                buffer.as_mut_ptr(),
+                buffer.len() as isize,
+                0x0800_0100,
+            )
+        };
+        if !success {
+            return "<unavailable>".to_string();
+        }
+        unsafe { CStr::from_ptr(buffer.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn is_desktop_window(owner: &str, name: &str, bounds: Rect, display: Rect) -> bool {
+        let owner = owner.to_ascii_lowercase();
+        let name = name.trim().to_ascii_lowercase();
+        let name_missing = name.is_empty() || name == "<unknown>" || name == "<unavailable>";
+        if owner == "finder" && (name_missing || name.contains("desktop")) {
+            return true;
+        }
+        owner == "dock"
+            && (name.contains("desktop")
+                || (name_missing && rect_area(bounds) >= rect_area(display) * 0.90))
+    }
+
+    fn is_display_chrome_window(owner: &str, name: &str, bounds: Rect, display: Rect) -> bool {
+        if matches!(
+            owner.to_ascii_lowercase().as_str(),
+            "dock" | "systemuiserver" | "control center" | "notification center"
+        ) {
+            return true;
+        }
+
+        let owner = owner.to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
+        let is_system_menu_bar = matches!(owner.as_str(), "window server" | "windowmanager")
+            && (name.contains("menu bar") || name.contains("menubar"))
+            && bounds.size[0] >= display.size[0] * 0.5
+            && bounds.size[1] <= display.size[1] * 0.10;
+        is_system_menu_bar
+    }
+
+    fn is_system_window_owner(owner: &str) -> bool {
+        matches!(
+            owner.to_ascii_lowercase().as_str(),
+            "window server" | "loginwindow" | "windowmanager" | "spotlight"
+        )
+    }
+
+    fn rect_intersection(left: Rect, right: Rect) -> Option<Rect> {
+        let min_x = left.origin[0].max(right.origin[0]);
+        let min_y = left.origin[1].max(right.origin[1]);
+        let max_x = (left.origin[0] + left.size[0]).min(right.origin[0] + right.size[0]);
+        let max_y = (left.origin[1] + left.size[1]).min(right.origin[1] + right.size[1]);
+        (max_x > min_x && max_y > min_y).then_some(Rect {
+            origin: [min_x, min_y],
+            size: [max_x - min_x, max_y - min_y],
+        })
+    }
+
+    fn rect_area(rect: Rect) -> f64 {
+        rect.size[0].max(0.0) * rect.size[1].max(0.0)
+    }
+
+    fn union_area(rectangles: &[Rect]) -> f64 {
+        let mut x_edges = rectangles
+            .iter()
+            .filter(|rect| rect.size[0] > 0.0 && rect.size[1] > 0.0)
+            .flat_map(|rect| [rect.origin[0], rect.origin[0] + rect.size[0]])
+            .collect::<Vec<_>>();
+        x_edges.sort_by(f64::total_cmp);
+        x_edges.dedup_by(|left, right| *left == *right);
+
+        let mut area = 0.0;
+        for edge in x_edges.windows(2) {
+            let width = edge[1] - edge[0];
+            if width <= 0.0 {
+                continue;
+            }
+            let mut intervals = rectangles
+                .iter()
+                .filter(|rect| {
+                    rect.size[0] > 0.0
+                        && rect.size[1] > 0.0
+                        && rect.origin[0] < edge[1]
+                        && rect.origin[0] + rect.size[0] > edge[0]
+                })
+                .map(|rect| (rect.origin[1], rect.origin[1] + rect.size[1]))
+                .collect::<Vec<_>>();
+            intervals.sort_by(|left, right| left.0.total_cmp(&right.0));
+
+            let mut covered_height = 0.0;
+            let mut current: Option<(f64, f64)> = None;
+            for interval in intervals {
+                match current {
+                    Some((start, end)) if interval.0 <= end => {
+                        current = Some((start, end.max(interval.1)));
+                    }
+                    Some((start, end)) => {
+                        covered_height += end - start;
+                        current = Some(interval);
+                    }
+                    None => current = Some(interval),
                 }
             }
-            CFRelease(windows);
-            covered
+            if let Some((start, end)) = current {
+                covered_height += end - start;
+            }
+            area += width * covered_height;
         }
+        area
+    }
+
+    fn format_rect(bounds: Rect) -> String {
+        format!(
+            "x={:.0}, y={:.0}, width={:.0}, height={:.0}",
+            bounds.origin[0], bounds.origin[1], bounds.size[0], bounds.size[1]
+        )
     }
 
     fn create_cf_string(value: &'static std::ffi::CStr) -> *const c_void {

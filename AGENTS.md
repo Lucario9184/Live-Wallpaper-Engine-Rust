@@ -26,7 +26,7 @@ V1 is the existing baseline. The current authorized scope is V2 only: stop decod
 
 - Keep platform-specific APIs inside their backend crates. The core owns the backend trait and shared configuration/errors.
 - Prefer native media playback paths which leave decoding and presentation in hardware/system frameworks.
-- V2 must pause the native player and hide the wallpaper window while any pause condition is active, and resume only after all pause conditions clear.
+- V2 must pause the native player while any pause condition is active. On macOS, keep the wallpaper window visible on the last rendered frame; on Windows, the wallpaper HWND may be hidden. Resume only after all pause conditions clear.
 - Use OS notifications/hooks for V2 state changes. A one-time startup state read is acceptable; recurring polling is not.
 - Keep the 30 FPS cap independent of playback speed. If a platform playback API cannot enforce it, document the limitation rather than changing video speed or claiming the cap works.
 - Log failures with context, including desktop host attachment, device/media initialization, and playback setup.
