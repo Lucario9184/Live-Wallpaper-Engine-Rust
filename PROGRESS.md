@@ -15,6 +15,8 @@
 - macOS selector audit: migrated AVFoundation asset, item, player, video-composition, player-layer, and looper calls to typed objc2 bindings. Checked the remaining manual AppKit, Foundation, and Core Animation selectors against the generated objc2 bindings; each selector is present in Apple's framework headers.
 - V2 macOS coverage/logging: compares opaque windows above each wallpaper window, ignores this process, desktop and known system UI windows, discounts Dock/menu-bar regions, and pauses only when a monitor's usable area is at least 99.5% covered. Pause/resume logs list individual causes; coverage logs include owner, layer, and bounds. Added app lifecycle notifications plus Accessibility minimize/close notifications when permission is available.
 - V2 macOS startup/resume: shows desktop-level windows and starts playback before the first blocker snapshot. Pausing leaves the player layer visible on its last frame.
+- User-reported Mac verification: the wallpaper starts and works on the user's Mac. This result was not independently observed in this work session; runtime V2 state transitions remain unverified here.
+- V3 step 1: added native pause/resume and quit menus: a macOS menu bar status item and a Windows notification-area icon using native OS APIs. The macOS release build passes; menu runtime behavior and Windows compilation/runtime have not been verified.
 - macOS release build: `cargo build --release -p wallpaper --offline` succeeds. This confirms compilation only.
 - V2 Windows: added WinEvent foreground/window hooks, WTS lock notifications, and registered AC/battery, Battery Saver, and display-state notifications. The intended response is to pause Media Foundation and hide the wallpaper HWND; the code is not Windows-compiled or runtime-tested here.
 - Attempted real-video run with a local 29.97-second MP4. The run created the looper and called `play()`, then exited because `NSScreen.screens` returned zero screens in this command environment. Looping is not confirmed.
@@ -22,22 +24,23 @@
 
 ## In progress
 
+- V3 step 2 in progress: implement video import/switching, app-data library, last-used startup, and TOML settings.
+
 - Verify the macOS observer behavior on macOS 13+ with a 1080p30 MP4 and Accessibility permission enabled.
-- Re-run the real MP4 in a display-attached macOS session; verify the empty desktop stays unpaused, then verify fullscreen/maximized coverage, minimized/closed windows, lock/sleep, and power transitions before claiming V2 works.
 - Verify the Windows backend on Windows 10/11, including Windows 11 24H2, with a Windows Rust target installed.
 - Windows FPS capping is unresolved: the integrated Media Engine API exposes no direct maximum-frame-rate control.
 
 ## Next
 
-- V2 remains incomplete on Windows until the 30 FPS cap is implemented through a suitable renderer and the Windows backend is compiled and exercised.
-- Verify macOS state transitions and measure resource use with a supplied 1080p30 MP4.
-- Compile and verify the Windows backend on Windows 10/11, including 24H2, then measure resource use there.
-- Stop before V3 and V4.
+- V3 step 2: implement video choosing, library import/switching, last-used startup, and TOML settings.
+- V3 step 3: add scaling, rotation, pause-on-battery, launch-at-login, and monitor-change handling.
+- Stop after V3; do not start V4.
 
 ## Known bugs and limitations
 
-- macOS runtime playback and V2 behavior are unverified. `cargo run --release -p wallpaper -- <video>` exits before window creation because this runner reports no screens; use a display-attached macOS session before claiming runtime success.
-- Windows playback has not been run on Windows 10/11.
+- The user reports that macOS wallpaper playback works. V2 state transitions and the new V3 UI still need runtime verification on macOS; this runner reports no screens when launched from the command environment.
+- Windows playback and all Windows UI remain untested on Windows 10/11.
+- The Windows tray implementation is present but was not compiled or run on Windows in this environment.
 - Windows cross-target compilation and Windows 10/11/24H2 runtime behavior have not been verified here.
 - Without Accessibility permission, workspace activation/deactivation, hide/unhide, termination, and Space notifications re-check coverage. A minimize or close within an app that stays active still needs Accessibility notification support; this limitation remains.
 - CPU/GPU/private-RAM targets have not been measured. The <80 MB private RAM, <2% of one CPU core, and <5% GPU figures are targets only.

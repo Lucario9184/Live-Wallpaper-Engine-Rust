@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use wallpaper_core::{BackendError, WallpaperConfig};
 use windows::{
     Win32::{
-        Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
@@ -46,18 +46,26 @@ use windows::{
         },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            Shell::{
+                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
+            },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-                EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_STATECHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-                EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-                GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect,
-                GetWindowThreadProcessId, HWND_BOTTOM, IsZoomed, MSG, OBJID_WINDOW,
+                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+                DestroyWindow, DispatchMessageW, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_SHOW, EVENT_OBJECT_STATECHANGE, EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW,
+                FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+                GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HWND_BOTTOM,
+                IDI_APPLICATION, IsZoomed, LoadIconW, MF_STRING, MSG, OBJID_WINDOW,
                 PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-                PBT_POWERSETTINGCHANGE, PostThreadMessageW, RegisterClassW, SW_HIDE,
-                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW, SetWindowPos,
-                ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-                WM_APP, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
+                PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, PostThreadMessageW,
+                RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TPM_NONOTIFY,
+                TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+                WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU,
+                WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
+                WNDCLASSW,
             },
         },
     },
@@ -66,6 +74,10 @@ use windows::{
 
 const PROGMAN_SPAWN_WORKERW: u32 = 0x052C;
 const STATE_CHANGE_MESSAGE: u32 = WM_APP + 1;
+const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 2;
+const TRAY_ICON_ID: u32 = 1;
+const TRAY_COMMAND_PAUSE: usize = 1001;
+const TRAY_COMMAND_QUIT: usize = 1002;
 const DISPLAY_STATE_OFF: u8 = 0;
 const BATTERY_POWER_SOURCE: u8 = 1;
 
@@ -74,6 +86,7 @@ static BATTERY_SAVER: AtomicBool = AtomicBool::new(false);
 static DISPLAY_ASLEEP: AtomicBool = AtomicBool::new(false);
 static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 static FOREGROUND_COVERS_WALLPAPER: AtomicBool = AtomicBool::new(false);
+static MANUAL_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
@@ -309,6 +322,7 @@ struct EventSystem {
     power_notifications: Vec<HPOWERNOTIFY>,
     win_event_hooks: Vec<HWINEVENTHOOK>,
     session_notifications_registered: bool,
+    tray_icon: Option<TrayIcon>,
 }
 
 impl EventSystem {
@@ -332,7 +346,10 @@ impl EventSystem {
             power_notifications: Vec::new(),
             win_event_hooks: Vec::new(),
             session_notifications_registered: false,
+            tray_icon: None,
         };
+
+        events.tray_icon = Some(TrayIcon::install(hwnd)?);
 
         unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
             .map_err(|error| logged("register Windows lock/unlock notifications", error))?;
@@ -391,6 +408,9 @@ impl EventSystem {
 
 impl Drop for EventSystem {
     fn drop(&mut self) {
+        if let Some(mut tray_icon) = self.tray_icon.take() {
+            tray_icon.remove();
+        }
         for hook in self.win_event_hooks.drain(..) {
             if !unsafe { UnhookWinEvent(hook) }.as_bool() {
                 eprintln!("wallpaper: remove Windows foreground/window event hook failed");
@@ -409,6 +429,55 @@ impl Drop for EventSystem {
         if let Err(error) = unsafe { DestroyWindow(self.hwnd) } {
             eprintln!("wallpaper: destroy Windows power event window failed: {error}");
         }
+    }
+}
+
+struct TrayIcon {
+    data: NOTIFYICONDATAW,
+    registered: bool,
+}
+
+impl TrayIcon {
+    fn install(hwnd: HWND) -> Result<Self, BackendError> {
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }
+            .map_err(|error| logged("load Windows tray icon", error))?;
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: TRAY_CALLBACK_MESSAGE,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip = "Live Wallpaper".encode_utf16().collect::<Vec<_>>();
+        data.szTip[..tip.len()].copy_from_slice(&tip);
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
+            return Err(logged(
+                "add Windows notification area icon",
+                WindowsError::from_thread(),
+            ));
+        }
+        eprintln!("wallpaper: Windows tray menu is available");
+        Ok(Self {
+            data,
+            registered: true,
+        })
+    }
+
+    fn remove(&mut self) {
+        if self.registered {
+            if !unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) }.as_bool() {
+                eprintln!("wallpaper: remove Windows tray icon failed");
+            }
+            self.registered = false;
+        }
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        self.remove();
     }
 }
 
@@ -453,7 +522,8 @@ fn reconcile_playback(
     paused: &mut bool,
     initialized: &mut bool,
 ) -> Result<(), BackendError> {
-    let should_pause = ON_BATTERY.load(Ordering::SeqCst)
+    let should_pause = MANUAL_PAUSED.load(Ordering::SeqCst)
+        || ON_BATTERY.load(Ordering::SeqCst)
         || BATTERY_SAVER.load(Ordering::SeqCst)
         || DISPLAY_ASLEEP.load(Ordering::SeqCst)
         || SESSION_LOCKED.load(Ordering::SeqCst)
@@ -574,6 +644,15 @@ unsafe extern "system" fn power_event_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == TRAY_CALLBACK_MESSAGE {
+        if matches!(
+            lparam.0 as u32,
+            WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONUP
+        ) {
+            show_tray_menu(hwnd);
+        }
+        return LRESULT(0);
+    }
     if message == WM_POWERBROADCAST {
         let event = wparam.0 as u32;
         let mut changed = false;
@@ -614,6 +693,58 @@ unsafe extern "system" fn power_event_window_proc(
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn show_tray_menu(hwnd: HWND) {
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(menu) => menu,
+        Err(error) => {
+            eprintln!("wallpaper: create tray menu failed: {error}");
+            return;
+        }
+    };
+    let pause_label = if MANUAL_PAUSED.load(Ordering::SeqCst) {
+        w!("Resume")
+    } else {
+        w!("Pause")
+    };
+    let append_pause = unsafe { AppendMenuW(menu, MF_STRING, TRAY_COMMAND_PAUSE, pause_label) };
+    let append_quit = unsafe { AppendMenuW(menu, MF_STRING, TRAY_COMMAND_QUIT, w!("Quit")) };
+    if let Err(error) = append_pause.and(append_quit) {
+        eprintln!("wallpaper: populate tray menu failed: {error}");
+        let _ = unsafe { DestroyMenu(menu) };
+        return;
+    }
+
+    let mut cursor = POINT::default();
+    if let Err(error) = unsafe { GetCursorPos(&mut cursor) } {
+        eprintln!("wallpaper: read cursor for tray menu failed: {error}");
+        let _ = unsafe { DestroyMenu(menu) };
+        return;
+    }
+    unsafe { SetForegroundWindow(hwnd) };
+    let selected = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            Some(0),
+            hwnd,
+            None,
+        )
+    }
+    .0 as usize;
+    let _ = unsafe { PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0)) };
+    let _ = unsafe { DestroyMenu(menu) };
+
+    if selected == TRAY_COMMAND_PAUSE {
+        let should_pause = !MANUAL_PAUSED.load(Ordering::SeqCst);
+        MANUAL_PAUSED.store(should_pause, Ordering::SeqCst);
+        notify_state_change();
+    } else if selected == TRAY_COMMAND_QUIT {
+        unsafe { PostQuitMessage(0) };
+    }
 }
 
 unsafe extern "system" fn find_worker_behind_icons(hwnd: HWND, lparam: LPARAM) -> BOOL {

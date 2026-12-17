@@ -20,7 +20,7 @@
 - V3: tray and media library.
 - V4: packaging.
 
-V1 is the existing baseline. The current authorized scope is V2 only: stop decoding and rendering when a foreground fullscreen/maximized window covers the wallpaper, the screen is locked or asleep, battery saver is enabled, or the computer is on battery; add a 30 FPS cap; and use OS events rather than polling. Stop after V2. Do not start V3 or V4.
+V1 is the existing baseline and V2 is the current power-saving baseline. The current authorized scope is V3 only: add a native menu bar/tray menu, video library and small TOML settings file, no-argument startup from the last-used video, and monitor-change handling. Preserve existing playback and pause behavior. Stop after V3. Do not start V4.
 
 ## Engineering notes
 

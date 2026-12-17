@@ -19,19 +19,21 @@ impl WallpaperBackend for MacosBackend {
 #[cfg(target_os = "macos")]
 mod native {
     use block2::RcBlock;
+    use objc2::sel;
     use objc2::{
-        MainThreadMarker,
+        DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
         encode::{Encode, Encoding},
         msg_send,
         rc::Retained,
         runtime::{AnyClass, AnyObject},
     };
+    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
     use objc2_av_foundation::{
         AVMutableVideoComposition, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
         AVURLAsset,
     };
     use objc2_core_media::CMTime as AvCMTime;
-    use objc2_foundation::{NSArray, NSURL};
+    use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString, NSURL};
     use std::{
         ffi::{CStr, CString, c_char, c_void},
         os::unix::ffi::OsStrExt,
@@ -172,6 +174,7 @@ mod native {
         asleep: bool,
         on_battery: bool,
         low_power: bool,
+        manual_paused: bool,
     }
 
     impl PauseConditions {
@@ -181,6 +184,7 @@ mod native {
                 || self.asleep
                 || self.on_battery
                 || self.low_power
+                || self.manual_paused
         }
 
         fn describe(&self) -> String {
@@ -218,6 +222,9 @@ mod native {
             }
             if self.low_power {
                 reasons.push("Low Power Mode enabled".to_string());
+            }
+            if self.manual_paused {
+                reasons.push("paused from menu".to_string());
             }
             if reasons.is_empty() {
                 "no pause conditions".to_string()
@@ -386,6 +393,7 @@ mod native {
             looper,
         ));
         let runtime_ptr = runtime.as_mut() as *mut RuntimeState;
+        let _menu = MacMenu::new(main_thread, runtime_ptr)?;
         register_power_and_workspace_events(runtime_ptr, &mut runtime)?;
         let power_source = unsafe {
             IOPSNotificationCreateRunLoopSource(
@@ -430,6 +438,7 @@ mod native {
         asleep: bool,
         conditions: PauseConditions,
         loop_confirmation_logged: bool,
+        manual_paused: bool,
     }
 
     impl RuntimeState {
@@ -451,6 +460,7 @@ mod native {
                 asleep: false,
                 conditions: PauseConditions::default(),
                 loop_confirmation_logged: false,
+                manual_paused: false,
             }
         }
 
@@ -483,6 +493,7 @@ mod native {
                 asleep: self.asleep,
                 on_battery: on_battery_power(),
                 low_power: low_power_mode_enabled(),
+                manual_paused: self.manual_paused,
             };
             let was_blocked = previous.is_blocked();
             let is_blocked = current.is_blocked();
@@ -555,6 +566,11 @@ mod native {
             self.update_focused_accessibility_window();
         }
 
+        fn toggle_manual_pause(&mut self) {
+            self.manual_paused = !self.manual_paused;
+            self.refresh();
+        }
+
         fn update_focused_accessibility_window(&mut self) {
             if self.accessibility.observer.is_null() || self.accessibility.application.is_null() {
                 return;
@@ -600,6 +616,115 @@ mod native {
         fn accessibility_event(&mut self) {
             self.update_focused_accessibility_window();
             self.refresh();
+        }
+    }
+
+    struct MenuTargetIvars {
+        runtime: std::cell::Cell<*mut RuntimeState>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = MenuTargetIvars]
+        struct MenuTarget;
+
+        unsafe impl NSObjectProtocol for MenuTarget {}
+
+        impl MenuTarget {
+            #[unsafe(method(togglePause:))]
+            fn toggle_pause(&self, sender: &AnyObject) {
+                let runtime = self.ivars().runtime.get();
+                if let Some(runtime) = unsafe { runtime.as_mut() } {
+                    runtime.toggle_manual_pause();
+                    let title = NSString::from_str(if runtime.manual_paused {
+                        "Resume"
+                    } else {
+                        "Pause"
+                    });
+                    let menu_item = unsafe { &*(sender as *const AnyObject as *const NSMenuItem) };
+                    menu_item.setTitle(&title);
+                }
+            }
+
+            #[unsafe(method(quit:))]
+            fn quit(&self, sender: &AnyObject) {
+                let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+                app.terminate(Some(sender));
+            }
+        }
+    );
+
+    impl MenuTarget {
+        fn new(mtm: MainThreadMarker, runtime: *mut RuntimeState) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(MenuTargetIvars {
+                runtime: std::cell::Cell::new(runtime),
+            });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    struct MacMenu {
+        status_bar: Retained<NSStatusBar>,
+        status_item: Retained<NSStatusItem>,
+        _target: Retained<MenuTarget>,
+    }
+
+    impl MacMenu {
+        fn new(mtm: MainThreadMarker, runtime: *mut RuntimeState) -> Result<Self, BackendError> {
+            let target = MenuTarget::new(mtm, runtime);
+            let status_bar = NSStatusBar::systemStatusBar();
+            let status_item = status_bar.statusItemWithLength(-1.0);
+            let button = status_item.button(mtm).ok_or_else(|| {
+                BackendError::new("macOS status item did not create a menu bar button")
+            })?;
+            let button_title = NSString::from_str("Wallpaper");
+            button.setTitle(&button_title);
+
+            let menu_title = NSString::from_str("Wallpaper");
+            let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &menu_title);
+            let pause_item = Self::action_item(mtm, "Pause", sel!(togglePause:), &target);
+            let quit_item = Self::action_item(mtm, "Quit", sel!(quit:), &target);
+            menu.addItem(&pause_item);
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            menu.addItem(&quit_item);
+            status_item.setMenu(Some(&menu));
+
+            Ok(Self {
+                status_bar,
+                status_item,
+                _target: target,
+            })
+        }
+
+        fn action_item(
+            mtm: MainThreadMarker,
+            title: &str,
+            action: objc2::runtime::Sel,
+            target: &MenuTarget,
+        ) -> Retained<NSMenuItem> {
+            let title = NSString::from_str(title);
+            let key = NSString::from_str("");
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &title,
+                    Some(action),
+                    &key,
+                )
+            };
+            let target_object = unsafe { &*(target as *const MenuTarget as *const AnyObject) };
+            unsafe {
+                item.setTarget(Some(target_object));
+                item.setAction(Some(action));
+            }
+            item
+        }
+    }
+
+    impl Drop for MacMenu {
+        fn drop(&mut self) {
+            self.status_bar.removeStatusItem(&self.status_item);
         }
     }
 
