@@ -20,7 +20,7 @@
 - V3: tray and media library.
 - V4: packaging.
 
-V1 is the existing baseline and V2 is the current power-saving baseline. The current authorized scope is V3 only: add a native menu bar/tray menu, video library and small TOML settings file, no-argument startup from the last-used video, and monitor-change handling. Preserve existing playback and pause behavior. Stop after V3. Do not start V4.
+V1 and V2 are the existing playback and power-saving baselines; V3 implementation is complete. Follow the ordered remaining work in `PROGRESS.md`: prevent audio decoding, replace deprecated AVFoundation composition calls, measure 1080p30 resource use and cadence on macOS, then do V4 packaging, followed by Windows testing. Preserve existing playback and pause behavior. Keep platform verification and measured results explicit.
 
 ## Engineering notes
 
