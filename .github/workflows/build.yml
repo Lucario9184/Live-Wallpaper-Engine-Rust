@@ -1,0 +1,40 @@
+name: Build artifacts
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS app and DMG
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build app and disk image
+        run: ./scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-and-dmg
+          path: dist/
+          if-no-files-found: error
+
+  windows-compile:
+    name: Windows compile-only (runtime untested)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile Windows release executable (no runtime test)
+        run: cargo build --release -p wallpaper
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-compile-only
+          path: target/release/wallpaper.exe
+          if-no-files-found: error
