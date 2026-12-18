@@ -865,7 +865,10 @@ fn show_tray_menu(hwnd: HWND) {
     }
     if !menu_failed {
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
-            .and_then(|()| AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Scaling")))
+            .and_then(|()| {
+                // `menu` is live here, and `w!` supplies a static, NUL-terminated label.
+                unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Scaling")) }
+            })
             .map_err(|error| {
                 eprintln!("wallpaper: add scaling heading to tray menu failed: {error}");
                 menu_failed = true;

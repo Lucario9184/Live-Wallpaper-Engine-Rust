@@ -32,6 +32,7 @@
 - V4 macOS runtime check: launched the installed bundle from `/Applications` and saw the saved video render. A temporary `RunAtLoad` LaunchAgent using the packaged executable reached `running` in `launchctl`; the test agent was removed afterward. A full logout/login and the in-app launch-at-login toggle were not tested.
 - Windows compile repair: moved `BOOL` to `windows::core`, added the direct `windows-core` dependency needed by `#[implement]`, imported the missing window-style constants, and removed the unused `MF_DISABLED` import from the CI-reported failure.
 - Windows follow-up compile fixes: converted both `file_uri` I/O errors into `windows_core::Error`, passed `MF_MEDIA_ENGINE_FORCEMUTE.0 as u32` to `CreateInstance`, and passed `Some(hwnd)` to `PostMessageW`. Audited the other Windows 0.62 calls with optional HWND parameters and the `file_uri` error paths; no additional mismatches were found.
+- Windows unsafe menu-call fix: wrapped the Scaling heading's `AppendMenuW` call inside its `and_then` closure in an unsafe block, with a comment documenting the live menu handle and static NUL-terminated label. Scanned the other tray-menu calls and chained calls for the same issue; none were unwrapped. The macOS release build passes after this edit; it does not compile the Windows module.
 
 ## In progress
 
