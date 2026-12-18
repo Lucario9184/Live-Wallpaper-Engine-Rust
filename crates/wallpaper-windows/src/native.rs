@@ -169,11 +169,11 @@ pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
     }
     .map_err(|error| logged("create Media Engine factory", error))?;
     let engine: IMFMediaEngine =
-        unsafe { factory.CreateInstance(MF_MEDIA_ENGINE_FORCEMUTE, &attributes) }
+        unsafe { factory.CreateInstance(MF_MEDIA_ENGINE_FORCEMUTE.0 as u32, &attributes) }
             .map_err(|error| logged("create Media Foundation playback engine", error))?;
 
     let media_uri = file_uri(&config.video_path)
-        .map_err(|error| logged("convert MP4 path to a Media Foundation URL", error))?;
+        .map_err(|error| logged("convert MP4 path to a Media Foundation URL", error.into()))?;
     unsafe {
         engine
             .SetSource(&BSTR::from(media_uri))
@@ -607,7 +607,12 @@ fn switch_media_source(
         logged_message("import selected MP4 into video library", &error.to_string())
     })?;
     let media_uri = file_uri(&path)
-        .map_err(|error| logged("convert selected MP4 path to a Media Foundation URL", error))?;
+        .map_err(|error| {
+            logged(
+                "convert selected MP4 path to a Media Foundation URL",
+                error.into(),
+            )
+        })?;
     unsafe {
         engine
             .Pause()
@@ -988,7 +993,7 @@ fn show_tray_menu(hwnd: HWND) {
         )
     }
     .0 as usize;
-    let _ = unsafe { PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0)) };
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
     let _ = unsafe { DestroyMenu(menu) };
 
     if selected == TRAY_COMMAND_CHOOSE_VIDEO {

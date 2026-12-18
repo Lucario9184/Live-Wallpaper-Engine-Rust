@@ -31,13 +31,14 @@
 - V4 macOS packaging: added a menu-bar-only `.app` bundle (`LSUIElement`), a script that builds the app and drag-to-Applications DMG, a short README, and macOS/Windows GitHub Actions artifact jobs. The macOS release build, Info.plist lint, and DMG creation succeeded on this Mac.
 - V4 macOS runtime check: launched the installed bundle from `/Applications` and saw the saved video render. A temporary `RunAtLoad` LaunchAgent using the packaged executable reached `running` in `launchctl`; the test agent was removed afterward. A full logout/login and the in-app launch-at-login toggle were not tested.
 - Windows compile repair: moved `BOOL` to `windows::core`, added the direct `windows-core` dependency needed by `#[implement]`, imported the missing window-style constants, and removed the unused `MF_DISABLED` import from the CI-reported failure.
+- Windows follow-up compile fixes: converted both `file_uri` I/O errors into `windows_core::Error`, passed `MF_MEDIA_ENGINE_FORCEMUTE.0 as u32` to `CreateInstance`, and passed `Some(hwnd)` to `PostMessageW`. Audited the other Windows 0.62 calls with optional HWND parameters and the `file_uri` error paths; no additional mismatches were found.
 
 ## In progress
 
 - V1–V4 implementation steps are complete and committed. The user manually tested the listed V1–V3 behavior on their Mac; this session also launched the packaged macOS app and tested its executable through a temporary RunAtLoad agent. Windows remains untested.
 - macOS video-only player items, completion-handler migration, and the conditional frame-composition path are release-build checked; runtime behavior and CPU impact after the latest changes remain unverified.
 - Windows FPS capping is unresolved: the integrated Media Engine API exposes no direct maximum-frame-rate control.
-- The Windows compile repair is not compiled locally: this Mac lacks the `x86_64-pc-windows-msvc` standard library, so `cargo check --target x86_64-pc-windows-msvc` fails before compiling the Windows crate.
+- The Windows compile repairs remain uncompiled locally: this Mac lacks the `x86_64-pc-windows-msvc` standard library, so `cargo check --target x86_64-pc-windows-msvc` fails before compiling the Windows crate.
 
 ## Next
 
