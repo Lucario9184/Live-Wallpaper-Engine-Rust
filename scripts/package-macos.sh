@@ -18,15 +18,15 @@ if [[ ! -x "$binary" ]]; then
 fi
 
 mkdir -p "$output_dir"
-stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/wallpaper-package.XXXXXX")"
+stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/hushwall-package.XXXXXX")"
 trap 'rm -rf "$stage_dir"' EXIT
 
 staged_app="$stage_dir/$app_name.app"
 mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
-cp "$binary" "$staged_app/Contents/MacOS/wallpaper"
+cp "$binary" "$staged_app/Contents/MacOS/Hushwall"
 cp "$repo_root/packaging/macos/Info.plist" "$staged_app/Contents/Info.plist"
 cp "$repo_root/packaging/macos/AppIcon.icns" "$staged_app/Contents/Resources/AppIcon.icns"
-chmod 755 "$staged_app/Contents/MacOS/wallpaper"
+chmod 755 "$staged_app/Contents/MacOS/Hushwall"
 
 rm -rf "$app_bundle" "$dmg_path"
 ditto "$staged_app" "$app_bundle"

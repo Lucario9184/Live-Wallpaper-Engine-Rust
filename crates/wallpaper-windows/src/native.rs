@@ -69,15 +69,15 @@ use windows::{
                 FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
                 GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HWND_BOTTOM,
                 IDI_APPLICATION, IsZoomed, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-                OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-                PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
-                PostThreadMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-                SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
-                SetForegroundWindow, SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-                TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-                WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_LBUTTONUP,
-                WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW,
-                WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_VISIBLE,
+                OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+                PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, PostThreadMessageW,
+                RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+                SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowPos,
+                ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+                TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+                WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+                WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+                WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_VISIBLE,
             },
         },
     },
@@ -188,7 +188,7 @@ pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
     let mut paused = false;
     let mut initialized = false;
     reconcile_playback(&engine, hwnd, &mut paused, &mut initialized)?;
-    eprintln!("wallpaper: Windows Media Foundation playback ready (D3D11 device attached)");
+    eprintln!("Hushwall: Windows Media Foundation playback ready (D3D11 device attached)");
 
     let mut settings = config.settings.clone();
     message_loop(
@@ -199,7 +199,7 @@ pub fn run(config: &WallpaperConfig) -> Result<(), BackendError> {
         &config.app_data,
         &mut settings,
     )
-    .map_err(|error| logged("run wallpaper window message loop", error))?;
+    .map_err(|error| logged("run Hushwall window message loop", error))?;
     unsafe {
         engine
             .Shutdown()
@@ -254,9 +254,7 @@ fn create_d3d11_device()
     })?;
     unsafe { manager.ResetDevice(&device, reset_token) }
         .map_err(|error| logged("attach D3D11 device to Media Foundation", error))?;
-    eprintln!(
-        "wallpaper: hardware D3D11 video device selected at feature level {selected_level:?}"
-    );
+    eprintln!("Hushwall: hardware D3D11 video device selected at feature level {selected_level:?}");
     Ok((device, context, manager))
 }
 
@@ -305,11 +303,11 @@ fn create_wallpaper_window() -> Result<(HWND, WallpaperWindow), BackendError> {
         host =
             unsafe { FindWindowExW(Some(progman), None, w!("WorkerW"), None).unwrap_or_default() };
         if !host.0.is_null() {
-            eprintln!("wallpaper: using the Windows 11 24H2 Progman child WorkerW fallback");
+            eprintln!("Hushwall: using the Windows 11 24H2 Progman child WorkerW fallback");
         }
     }
     if host.0.is_null() {
-        eprintln!("wallpaper: no WorkerW found; attaching to Progman fallback");
+        eprintln!("Hushwall: no WorkerW found; attaching to Progman fallback");
         host = progman;
     }
 
@@ -322,7 +320,7 @@ fn create_wallpaper_window() -> Result<(HWND, WallpaperWindow), BackendError> {
         ));
     }
     let module = unsafe { GetModuleHandleW(None) }
-        .map_err(|error| logged("get wallpaper process module handle", error))?;
+        .map_err(|error| logged("get Hushwall process module handle", error))?;
     let instance = HINSTANCE(module.0);
     let ex_style = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
     let style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
@@ -342,7 +340,7 @@ fn create_wallpaper_window() -> Result<(HWND, WallpaperWindow), BackendError> {
             None,
         )
     }
-    .map_err(|error| logged("create click-through desktop wallpaper window", error))?;
+    .map_err(|error| logged("create Hushwall click-through desktop window", error))?;
 
     unsafe {
         SetWindowPos(
@@ -355,9 +353,9 @@ fn create_wallpaper_window() -> Result<(HWND, WallpaperWindow), BackendError> {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
     }
-    .map_err(|error| logged("place wallpaper beneath desktop icons", error))?;
+    .map_err(|error| logged("place Hushwall beneath desktop icons", error))?;
     eprintln!(
-        "wallpaper: attached wallpaper window to desktop host HWND {:?}",
+        "Hushwall: attached desktop window to desktop host HWND {:?}",
         host
     );
     Ok((hwnd, WallpaperWindow(hwnd)))
@@ -376,7 +374,7 @@ impl EventSystem {
         EVENT_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
         let mut power_status = SYSTEM_POWER_STATUS::default();
         if let Err(error) = unsafe { GetSystemPowerStatus(&mut power_status) } {
-            eprintln!("wallpaper: read initial Windows power state failed: {error}");
+            eprintln!("Hushwall: read initial Windows power state failed: {error}");
             ON_BATTERY.store(true, Ordering::SeqCst);
         } else {
             ON_BATTERY.store(power_status.ACLineStatus != 1, Ordering::SeqCst);
@@ -447,7 +445,7 @@ impl EventSystem {
             events.win_event_hooks.push(hook);
         }
 
-        eprintln!("wallpaper: Windows foreground, lock, display, and power events registered");
+        eprintln!("Hushwall: Windows foreground, lock, display, and power events registered");
         Ok(events)
     }
 }
@@ -459,21 +457,21 @@ impl Drop for EventSystem {
         }
         for hook in self.win_event_hooks.drain(..) {
             if !unsafe { UnhookWinEvent(hook) }.as_bool() {
-                eprintln!("wallpaper: remove Windows foreground/window event hook failed");
+                eprintln!("Hushwall: remove Windows foreground/window event hook failed");
             }
         }
         for notification in self.power_notifications.drain(..) {
             if let Err(error) = unsafe { UnregisterPowerSettingNotification(notification) } {
-                eprintln!("wallpaper: unregister Windows power notification failed: {error}");
+                eprintln!("Hushwall: unregister Windows power notification failed: {error}");
             }
         }
         if self.session_notifications_registered {
             if let Err(error) = unsafe { WTSUnRegisterSessionNotification(self.hwnd) } {
-                eprintln!("wallpaper: unregister Windows session notification failed: {error}");
+                eprintln!("Hushwall: unregister Windows session notification failed: {error}");
             }
         }
         if let Err(error) = unsafe { DestroyWindow(self.hwnd) } {
-            eprintln!("wallpaper: destroy Windows power event window failed: {error}");
+            eprintln!("Hushwall: destroy Windows power event window failed: {error}");
         }
     }
 }
@@ -496,7 +494,7 @@ impl TrayIcon {
             hIcon: icon,
             ..Default::default()
         };
-        let tip = "Live Wallpaper".encode_utf16().collect::<Vec<_>>();
+        let tip = "Hushwall".encode_utf16().collect::<Vec<_>>();
         data.szTip[..tip.len()].copy_from_slice(&tip);
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
             return Err(logged(
@@ -504,7 +502,7 @@ impl TrayIcon {
                 WindowsError::from_thread(),
             ));
         }
-        eprintln!("wallpaper: Windows tray menu is available");
+        eprintln!("Hushwall: Windows tray menu is available");
         Ok(Self {
             data,
             registered: true,
@@ -514,7 +512,7 @@ impl TrayIcon {
     fn remove(&mut self) {
         if self.registered {
             if !unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) }.as_bool() {
-                eprintln!("wallpaper: remove Windows tray icon failed");
+                eprintln!("Hushwall: remove Windows tray icon failed");
             }
             self.registered = false;
         }
@@ -582,12 +580,12 @@ fn reconcile_playback(
         unsafe { engine.Pause() }
             .map_err(|error| logged("pause Media Foundation playback", error))?;
         unsafe { ShowWindow(hwnd, SW_HIDE) };
-        eprintln!("wallpaper: paused for covered, locked, sleeping, or power-saving state");
+        eprintln!("Hushwall: paused for covered, locked, sleeping, or power-saving state");
     } else {
         unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         unsafe { engine.Play() }
             .map_err(|error| logged("resume Media Foundation playback", error))?;
-        eprintln!("wallpaper: resumed after V2 pause conditions cleared");
+        eprintln!("Hushwall: resumed after V2 pause conditions cleared");
     }
     *paused = should_pause;
     *initialized = true;
@@ -606,17 +604,16 @@ fn switch_media_source(
     let path = app_data.import_video(selected_path).map_err(|error| {
         logged_message("import selected MP4 into video library", &error.to_string())
     })?;
-    let media_uri = file_uri(&path)
-        .map_err(|error| {
-            logged(
-                "convert selected MP4 path to a Media Foundation URL",
-                error.into(),
-            )
-        })?;
+    let media_uri = file_uri(&path).map_err(|error| {
+        logged(
+            "convert selected MP4 path to a Media Foundation URL",
+            error.into(),
+        )
+    })?;
     unsafe {
         engine
             .Pause()
-            .map_err(|error| logged("pause before changing wallpaper video", error))?;
+            .map_err(|error| logged("pause before changing video", error))?;
         engine
             .SetSource(&BSTR::from(media_uri))
             .map_err(|error| logged("open selected MP4 in Media Foundation", error))?;
@@ -626,7 +623,7 @@ fn switch_media_source(
     }
     settings.last_video = Some(path);
     if let Err(error) = app_data.save_settings(settings) {
-        eprintln!("wallpaper: save last-used video setting failed: {error}");
+        eprintln!("Hushwall: save last-used video setting failed: {error}");
     }
     *initialized = false;
     reconcile_playback(engine, hwnd, paused, initialized)
@@ -687,7 +684,7 @@ fn notify_state_change() {
         if let Err(error) =
             unsafe { PostThreadMessageW(thread_id, STATE_CHANGE_MESSAGE, WPARAM(0), LPARAM(0)) }
         {
-            eprintln!("wallpaper: post V2 state update to Windows loop failed: {error}");
+            eprintln!("Hushwall: post V2 state update to Windows loop failed: {error}");
         }
     }
 }
@@ -745,7 +742,7 @@ unsafe extern "system" fn power_event_window_proc(
                 )
             } {
                 eprintln!(
-                    "wallpaper: resize desktop wallpaper after monitor change failed: {error}"
+                    "Hushwall: resize Hushwall desktop window after monitor change failed: {error}"
                 );
             }
             notify_state_change();
@@ -807,7 +804,7 @@ fn show_tray_menu(hwnd: HWND) {
     let menu = match unsafe { CreatePopupMenu() } {
         Ok(menu) => menu,
         Err(error) => {
-            eprintln!("wallpaper: create tray menu failed: {error}");
+            eprintln!("Hushwall: create tray menu failed: {error}");
             return;
         }
     };
@@ -817,7 +814,7 @@ fn show_tray_menu(hwnd: HWND) {
         (TRAY_COMMAND_NEXT_VIDEO, "Next video"),
     ] {
         if let Err(error) = append_text_menu_item(menu, id, label) {
-            eprintln!("wallpaper: populate tray menu failed: {error}");
+            eprintln!("Hushwall: populate tray menu failed: {error}");
             menu_failed = true;
             break;
         }
@@ -835,7 +832,7 @@ fn show_tray_menu(hwnd: HWND) {
                 .and_then(|()| AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Library")))
         }
         .map_err(|error| {
-            eprintln!("wallpaper: add library heading to tray menu failed: {error}");
+            eprintln!("Hushwall: add library heading to tray menu failed: {error}");
             menu_failed = true;
         });
         let current = app_data.and_then(|data| data.load_settings().ok()?.last_video);
@@ -858,7 +855,7 @@ fn show_tray_menu(hwnd: HWND) {
             if let Err(error) =
                 append_text_menu_item(menu, TRAY_COMMAND_LIBRARY_BASE + index, &label)
             {
-                eprintln!("wallpaper: add library video to tray menu failed: {error}");
+                eprintln!("Hushwall: add library video to tray menu failed: {error}");
                 menu_failed = true;
             }
         }
@@ -870,7 +867,7 @@ fn show_tray_menu(hwnd: HWND) {
                 unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Scaling")) }
             })
             .map_err(|error| {
-                eprintln!("wallpaper: add scaling heading to tray menu failed: {error}");
+                eprintln!("Hushwall: add scaling heading to tray menu failed: {error}");
                 menu_failed = true;
             });
         for (id, label, selected) in [
@@ -895,14 +892,14 @@ fn show_tray_menu(hwnd: HWND) {
             }
             let label = format!("{} {label}", if selected { "*" } else { " " });
             if let Err(error) = append_text_menu_item(menu, id, &label) {
-                eprintln!("wallpaper: add scaling choice to tray menu failed: {error}");
+                eprintln!("Hushwall: add scaling choice to tray menu failed: {error}");
                 menu_failed = true;
             }
         }
         if !menu_failed {
             let _ = unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Rotation")) }.map_err(
                 |error| {
-                    eprintln!("wallpaper: add rotation heading to tray menu failed: {error}");
+                    eprintln!("Hushwall: add rotation heading to tray menu failed: {error}");
                     menu_failed = true;
                 },
             );
@@ -925,7 +922,7 @@ fn show_tray_menu(hwnd: HWND) {
                 }
             );
             if let Err(error) = append_text_menu_item(menu, id, &label) {
-                eprintln!("wallpaper: add rotation choice to tray menu failed: {error}");
+                eprintln!("Hushwall: add rotation choice to tray menu failed: {error}");
                 menu_failed = true;
             }
         }
@@ -951,7 +948,7 @@ fn show_tray_menu(hwnd: HWND) {
                 (TRAY_COMMAND_LAUNCH_AT_LOGIN, launch_label),
             ] {
                 if let Err(error) = append_text_menu_item(menu, id, &label) {
-                    eprintln!("wallpaper: add tray setting failed: {error}");
+                    eprintln!("Hushwall: add tray setting failed: {error}");
                     menu_failed = true;
                     break;
                 }
@@ -966,9 +963,9 @@ fn show_tray_menu(hwnd: HWND) {
     if !menu_failed {
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
             .and_then(|()| append_text_menu_item(menu, TRAY_COMMAND_PAUSE, pause_label))
-            .and_then(|()| append_text_menu_item(menu, TRAY_COMMAND_QUIT, "Quit"))
+            .and_then(|()| append_text_menu_item(menu, TRAY_COMMAND_QUIT, "Quit Hushwall"))
             .map_err(|error| {
-                eprintln!("wallpaper: populate tray menu failed: {error}");
+                eprintln!("Hushwall: populate tray menu failed: {error}");
                 menu_failed = true;
             });
     }
@@ -979,7 +976,7 @@ fn show_tray_menu(hwnd: HWND) {
 
     let mut cursor = POINT::default();
     if let Err(error) = unsafe { GetCursorPos(&mut cursor) } {
-        eprintln!("wallpaper: read cursor for tray menu failed: {error}");
+        eprintln!("Hushwall: read cursor for tray menu failed: {error}");
         let _ = unsafe { DestroyMenu(menu) };
         return;
     }
@@ -1087,11 +1084,11 @@ fn apply_setting_menu_action(
         || action as usize == TRAY_COMMAND_ROTATE_270
     {
         eprintln!(
-            "wallpaper: selected rotation saved, but Windows Media Engine does not expose a per-wallpaper rotation control; the video image is unchanged"
+            "Hushwall: selected rotation saved, but Windows Media Engine does not expose a per-video rotation control; the video image is unchanged"
         );
     }
     if let Err(error) = app_data.save_settings(settings) {
-        eprintln!("wallpaper: save wallpaper settings failed: {error}");
+        eprintln!("Hushwall: save Hushwall settings failed: {error}");
     }
     if matches!(
         action as usize,
@@ -1118,13 +1115,13 @@ fn apply_windows_scaling(
     unsafe {
         engine
             .GetNativeVideoSize(Some(&mut video_width), Some(&mut video_height))
-            .map_err(|error| logged("read native wallpaper video size", error))?;
+            .map_err(|error| logged("read Hushwall video size", error))?;
     }
     let display_width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     let display_height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     if video_width == 0 || video_height == 0 || display_width <= 0 || display_height <= 0 {
         return Err(logged_message(
-            "apply Windows wallpaper scaling",
+            "apply Hushwall video scaling",
             "video or virtual desktop dimensions are not available yet",
         ));
     }
@@ -1169,7 +1166,7 @@ fn apply_windows_scaling(
     unsafe {
         media_engine_ex
             .UpdateVideoStream(Some(&source), Some(&destination), None)
-            .map_err(|error| logged("set Windows wallpaper scaling", error))?;
+            .map_err(|error| logged("set Hushwall video scaling", error))?;
     }
     Ok(())
 }
@@ -1179,10 +1176,7 @@ fn set_windows_launch_at_login(enabled: bool) -> Result<(), BackendError> {
     let value_name = w!("LiveWallpaperEngine");
     if enabled {
         let executable = std::env::current_exe().map_err(|error| {
-            logged_message(
-                "locate wallpaper executable for startup",
-                &error.to_string(),
-            )
+            logged_message("locate Hushwall executable for startup", &error.to_string())
         })?;
         let command = format!("\"{}\"", executable.to_string_lossy());
         let wide = command
@@ -1309,12 +1303,12 @@ fn message_loop(
                     settings,
                     setting_action,
                 ) {
-                    eprintln!("wallpaper: apply tray setting failed: {error}");
+                    eprintln!("Hushwall: apply tray setting failed: {error}");
                 }
             }
             if MEDIA_METADATA_READY.swap(false, Ordering::SeqCst) {
                 if let Err(error) = apply_windows_scaling(engine, hwnd, settings.scaling) {
-                    eprintln!("wallpaper: apply wallpaper scaling failed: {error}");
+                    eprintln!("Hushwall: apply Hushwall scaling failed: {error}");
                 }
             }
             let pending_video = PENDING_VIDEO_PATH
@@ -1331,10 +1325,10 @@ fn message_loop(
                     settings,
                     &path,
                 ) {
-                    eprintln!("wallpaper: switch wallpaper video failed: {error}");
+                    eprintln!("Hushwall: switch video failed: {error}");
                 }
             } else if let Err(error) = reconcile_playback(engine, hwnd, paused, initialized) {
-                eprintln!("wallpaper: update playback state failed: {error}");
+                eprintln!("Hushwall: update playback state failed: {error}");
             }
             continue;
         }
@@ -1384,7 +1378,7 @@ impl IMFMediaEngineNotify_Impl for EngineEvents_Impl {
             || event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0 as u32
             || event == MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR.0 as u32
         {
-            eprintln!("wallpaper: Media Foundation playback event {event} (detail {param2})");
+            eprintln!("Hushwall: Media Foundation playback event {event} (detail {param2})");
         }
         Ok(())
     }
@@ -1420,7 +1414,7 @@ impl MediaFoundation {
 impl Drop for MediaFoundation {
     fn drop(&mut self) {
         if let Err(error) = unsafe { MFShutdown() } {
-            eprintln!("wallpaper: Media Foundation shutdown failed: {error}");
+            eprintln!("Hushwall: Media Foundation shutdown failed: {error}");
         }
     }
 }
@@ -1430,7 +1424,7 @@ struct WallpaperWindow(HWND);
 impl Drop for WallpaperWindow {
     fn drop(&mut self) {
         if let Err(error) = unsafe { DestroyWindow(self.0) } {
-            eprintln!("wallpaper: destroy desktop wallpaper window failed: {error}");
+            eprintln!("Hushwall: destroy Hushwall desktop window failed: {error}");
         }
     }
 }
@@ -1441,6 +1435,6 @@ fn logged(stage: &str, error: WindowsError) -> BackendError {
 
 fn logged_message(stage: &str, detail: &str) -> BackendError {
     let message = format!("{stage}: {detail}");
-    eprintln!("wallpaper: {message}");
+    eprintln!("Hushwall: {message}");
     BackendError::new(message)
 }

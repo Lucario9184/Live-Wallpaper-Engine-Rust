@@ -3,7 +3,7 @@ use wallpaper_core::{AppData, WallpaperBackend, WallpaperConfig};
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("wallpaper: {error}");
+        eprintln!("Hushwall: {error}");
         std::process::exit(2);
     }
 }

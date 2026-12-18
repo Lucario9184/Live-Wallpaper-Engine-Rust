@@ -1,6 +1,6 @@
 # Hushwall
 
-A native Rust live wallpaper engine for macOS 13+ and Windows 10/11. Hushwall plays a looping MP4 behind desktop icons and provides native menu-bar/tray controls, a local video library, and power-saving pause rules.
+Hushwall is a native Rust desktop video background app for macOS 13+ and Windows 10/11. It plays a looping MP4 behind desktop icons and provides native menu-bar/tray controls, a local video library, and power-saving pause rules.
 
 ## Build and use
 

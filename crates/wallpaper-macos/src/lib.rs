@@ -28,7 +28,7 @@ mod native {
         runtime::{AnyClass, AnyObject},
     };
     use objc2_app_kit::{
-        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem,
+        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem,
         NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem, NSWindow,
     };
     use objc2_av_foundation::{
@@ -289,11 +289,24 @@ mod native {
         }
 
         let main_thread = MainThreadMarker::new()
-            .ok_or_else(|| BackendError::new("wallpaper setup must run on the main thread"))?;
+            .ok_or_else(|| BackendError::new("Hushwall setup must run on the main thread"))?;
         if let Err(error) = remove_legacy_launch_agent() {
-            eprintln!("wallpaper: remove legacy launch-at-login item failed: {error}");
+            eprintln!("Hushwall: remove legacy launch-at-login item failed: {error}");
         }
         let mut settings = config.settings.clone();
+        if settings.launch_at_login && !launch_at_login_enabled() {
+            match set_launch_at_login(true) {
+                Ok(status) if status == SMAppServiceStatus::Enabled => {
+                    eprintln!("Hushwall: restored launch-at-login registration for this app bundle")
+                }
+                Ok(status) => eprintln!(
+                    "Hushwall: launch-at-login registration needs attention for this app bundle (status: {status:?})"
+                ),
+                Err(error) => eprintln!(
+                    "Hushwall: could not restore launch-at-login registration for this app bundle: {error}"
+                ),
+            }
+        }
         settings.launch_at_login = launch_at_login_enabled();
 
         let video_url = file_url(&config.video_path)?;
@@ -338,7 +351,7 @@ mod native {
         let library_videos = config
             .app_data
             .library_videos()
-            .map_err(|error| BackendError::new(format!("read wallpaper video library: {error}")))?;
+            .map_err(|error| BackendError::new(format!("read Hushwall video library: {error}")))?;
         let menu = MacMenu::new(main_thread, runtime_ptr, &library_videos, &settings)?;
         runtime.pause_menu_item = Retained::as_ptr(&menu.pause_item);
         runtime.pause_battery_menu_item = Retained::as_ptr(&menu.pause_battery_item);
@@ -369,7 +382,7 @@ mod native {
             }
             runtime.power_source = power_source;
         } else {
-            eprintln!("wallpaper: could not install power source change notification");
+            eprintln!("Hushwall: could not install power source change notification");
         }
         runtime.refresh();
         unsafe { msg_send![ns_app, run] }
@@ -606,7 +619,7 @@ mod native {
             let view_alloc: *mut AnyObject = unsafe { msg_send![view_class, alloc] };
             let view = require_object(
                 unsafe { msg_send![view_alloc, initWithFrame: frame] },
-                "create wallpaper NSView",
+                "create Hushwall NSView",
             )?;
             unsafe {
                 let _: () = msg_send![view, setWantsLayer: true];
@@ -637,7 +650,7 @@ mod native {
             let window_number: isize = unsafe { msg_send![window_ptr, windowNumber] };
             if window_number < 0 {
                 return Err(BackendError::new(
-                    "desktop wallpaper window has no WindowServer window number",
+                    "Hushwall desktop window has no WindowServer window number",
                 ));
             }
             displays.push(WallpaperDisplay {
@@ -814,7 +827,7 @@ mod native {
                     if loop_count > 0 && !self.loop_confirmation_logged {
                         self.loop_confirmation_logged = true;
                         eprintln!(
-                            "wallpaper: AVPlayerLooper confirmed looping (count: {loop_count})"
+                            "Hushwall: AVPlayerLooper confirmed looping (count: {loop_count})"
                         );
                     }
                 }
@@ -839,16 +852,16 @@ mod native {
             unsafe {
                 if !was_blocked && is_blocked {
                     let _: () = msg_send![self.player, pause];
-                    eprintln!("wallpaper: paused; reasons: {}", current.describe());
+                    eprintln!("Hushwall: paused; reasons: {}", current.describe());
                 } else if was_blocked && !is_blocked {
                     for window in &self.windows {
                         let _: () = msg_send![Retained::as_ptr(window), orderFrontRegardless];
                     }
                     let _: () = msg_send![self.player, play];
-                    eprintln!("wallpaper: resumed; cleared: {}", previous.describe());
+                    eprintln!("Hushwall: resumed; cleared: {}", previous.describe());
                 } else if was_blocked && current != previous {
                     eprintln!(
-                        "wallpaper: pause conditions changed; active reasons: {}",
+                        "Hushwall: pause conditions changed; active reasons: {}",
                         current.describe()
                     );
                 }
@@ -865,7 +878,7 @@ mod native {
             if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
                 if pid > 0 && !self.accessibility.permission_warning_logged {
                     eprintln!(
-                        "wallpaper: Accessibility permission is needed for focused-window minimize/close events; app activation, deactivation, hide, termination, and Space events remain available"
+                        "Hushwall: Accessibility permission is needed for focused-window minimize/close events; app activation, deactivation, hide, termination, and Space events remain available"
                     );
                     self.accessibility.permission_warning_logged = true;
                 }
@@ -875,13 +888,13 @@ mod native {
             let mut observer = ptr::null();
             let error = unsafe { AXObserverCreate(pid, Some(accessibility_event), &mut observer) };
             if error != 0 || observer.is_null() {
-                eprintln!("wallpaper: create Accessibility window observer failed ({error})");
+                eprintln!("Hushwall: create Accessibility window observer failed ({error})");
                 return;
             }
             let application = unsafe { AXUIElementCreateApplication(pid) };
             if application.is_null() {
                 unsafe { CFRelease(observer) };
-                eprintln!("wallpaper: create Accessibility app element failed");
+                eprintln!("Hushwall: create Accessibility app element failed");
                 return;
             }
             self.accessibility.observer = observer;
@@ -889,7 +902,7 @@ mod native {
             let source = unsafe { AXObserverGetRunLoopSource(observer) };
             if source.is_null() {
                 self.accessibility.clear();
-                eprintln!("wallpaper: get Accessibility observer run loop source failed");
+                eprintln!("Hushwall: get Accessibility observer run loop source failed");
                 return;
             }
             self.accessibility.source = source;
@@ -1004,12 +1017,12 @@ mod native {
                     self.save_settings();
                     if enabled == requested_enabled {
                         eprintln!(
-                            "wallpaper: launch at login {}",
+                            "Hushwall: launch at login {}",
                             if enabled { "enabled" } else { "disabled" }
                         );
                     } else {
                         eprintln!(
-                            "wallpaper: launch-at-login status is {status:?}; update it in System Settings → Login Items"
+                            "Hushwall: launch-at-login status is {status:?}; update it in System Settings → Login Items"
                         );
                     }
                 }
@@ -1024,14 +1037,14 @@ mod native {
                         });
                     }
                     self.save_settings();
-                    eprintln!("wallpaper: change launch-at-login setting failed: {error}");
+                    eprintln!("Hushwall: change launch-at-login setting failed: {error}");
                 }
             }
         }
 
         fn save_settings(&self) {
             if let Err(error) = self.app_data.save_settings(&self.settings) {
-                eprintln!("wallpaper: save wallpaper settings failed: {error}");
+                eprintln!("Hushwall: save Hushwall settings failed: {error}");
             }
         }
 
@@ -1046,10 +1059,10 @@ mod native {
                         window.orderOut(None);
                         window.close();
                     }
-                    eprintln!("wallpaper: rebuilt desktop windows for monitor changes");
+                    eprintln!("Hushwall: rebuilt desktop windows for monitor changes");
                 }
                 Err(error) => eprintln!(
-                    "wallpaper: rebuild desktop windows after monitor change failed: {error}"
+                    "Hushwall: rebuild desktop windows after monitor change failed: {error}"
                 ),
             }
         }
@@ -1057,17 +1070,21 @@ mod native {
         fn choose_video(&mut self) {
             let mtm = MainThreadMarker::new().unwrap();
             let panel = NSOpenPanel::openPanel(mtm);
+            let title = NSString::from_str("Choose a video for Hushwall");
+            let prompt = NSString::from_str("Choose Video");
+            panel.setTitle(Some(&title));
+            panel.setPrompt(Some(&prompt));
             panel.setCanChooseFiles(true);
             panel.setCanChooseDirectories(false);
             if panel.runModal() != NSModalResponseOK {
                 return;
             }
             let Some(url) = panel.URLs().firstObject() else {
-                eprintln!("wallpaper: video chooser returned no URL");
+                eprintln!("Hushwall: video chooser returned no URL");
                 return;
             };
             let Some(path) = url.path() else {
-                eprintln!("wallpaper: selected video URL has no filesystem path");
+                eprintln!("Hushwall: selected video URL has no filesystem path");
                 return;
             };
             self.switch_to_video(PathBuf::from(path.to_string()));
@@ -1077,7 +1094,7 @@ mod native {
             let videos = match self.app_data.library_videos() {
                 Ok(videos) => videos,
                 Err(error) => {
-                    eprintln!("wallpaper: read video library failed: {error}");
+                    eprintln!("Hushwall: read video library failed: {error}");
                     return;
                 }
             };
@@ -1098,7 +1115,7 @@ mod native {
                         self.switch_to_video(path.clone());
                     }
                 }
-                Err(error) => eprintln!("wallpaper: read video library failed: {error}"),
+                Err(error) => eprintln!("Hushwall: read video library failed: {error}"),
             }
         }
 
@@ -1106,14 +1123,14 @@ mod native {
             let path = match self.app_data.import_video(&selected_path) {
                 Ok(path) => path,
                 Err(error) => {
-                    eprintln!("wallpaper: import selected MP4 into video library failed: {error}");
+                    eprintln!("Hushwall: import selected MP4 into video library failed: {error}");
                     return;
                 }
             };
             let url = match file_url(&path) {
                 Ok(url) => url,
                 Err(error) => {
-                    eprintln!("wallpaper: prepare selected video failed: {error}");
+                    eprintln!("Hushwall: prepare selected video failed: {error}");
                     return;
                 }
             };
@@ -1122,7 +1139,7 @@ mod native {
             let video_asset = match video_only_composition(&source_asset) {
                 Ok(asset) => asset,
                 Err(error) => {
-                    eprintln!("wallpaper: create video-only composition failed: {error}");
+                    eprintln!("Hushwall: create video-only composition failed: {error}");
                     return;
                 }
             };
@@ -1137,7 +1154,7 @@ mod native {
                 &item,
                 video_asset.nominal_frame_rate,
             ) {
-                eprintln!("wallpaper: configure selected video frame rate failed: {error}");
+                eprintln!("Hushwall: configure selected video frame rate failed: {error}");
                 return;
             }
 
@@ -1155,7 +1172,7 @@ mod native {
             self.settings.last_video = Some(path);
             self.loop_confirmation_logged = false;
             if let Err(error) = self.app_data.save_settings(&self.settings) {
-                eprintln!("wallpaper: save last-used video setting failed: {error}");
+                eprintln!("Hushwall: save last-used video setting failed: {error}");
             }
             self.update_library_menu();
             if self.conditions.is_blocked() {
@@ -1173,7 +1190,7 @@ mod native {
             let videos = match self.app_data.library_videos() {
                 Ok(videos) => videos,
                 Err(error) => {
-                    eprintln!("wallpaper: refresh video library menu failed: {error}");
+                    eprintln!("Hushwall: refresh video library menu failed: {error}");
                     return;
                 }
             };
@@ -1376,10 +1393,21 @@ mod native {
             let button = status_item.button(mtm).ok_or_else(|| {
                 BackendError::new("macOS status item did not create a menu bar button")
             })?;
-            let button_title = NSString::from_str("Wallpaper");
-            button.setTitle(&button_title);
+            let tooltip = NSString::from_str("Hushwall");
+            let symbol_name = NSString::from_str("play.rectangle.fill");
+            if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &symbol_name,
+                Some(&tooltip),
+            ) {
+                image.setTemplate(true);
+                button.setImage(Some(&image));
+                button.setTitle(&NSString::from_str(""));
+            } else {
+                button.setTitle(&NSString::from_str("Hushwall"));
+            }
+            button.setToolTip(Some(&tooltip));
 
-            let menu_title = NSString::from_str("Wallpaper");
+            let menu_title = NSString::from_str("Hushwall");
             let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &menu_title);
             let choose_item = Self::action_item(mtm, "Choose Video…", sel!(chooseVideo:), &target);
             let next_item = Self::action_item(mtm, "Next Video", sel!(nextVideo:), &target);
@@ -1481,7 +1509,7 @@ mod native {
                 NSControlStateValueOff
             });
 
-            let quit_item = Self::action_item(mtm, "Quit", sel!(quit:), &target);
+            let quit_item = Self::action_item(mtm, "Quit Hushwall", sel!(quit:), &target);
             menu.addItem(&choose_item);
             menu.addItem(&next_item);
             menu.addItem(&library_item);
@@ -1637,7 +1665,7 @@ mod native {
                     || notification_name.to_bytes() == b"AXMoved"
                 {
                     eprintln!(
-                        "wallpaper: register Accessibility {} notification failed ({error})",
+                        "Hushwall: register Accessibility {} notification failed ({error})",
                         notification_name.to_string_lossy()
                     );
                 }
@@ -1805,7 +1833,7 @@ mod native {
                 runtime,
             )?;
         } else {
-            eprintln!("wallpaper: distributed lock state notifications are unavailable");
+            eprintln!("Hushwall: distributed lock state notifications are unavailable");
         }
         Ok(())
     }
@@ -1888,7 +1916,7 @@ mod native {
             };
             if window_list.is_null() {
                 eprintln!(
-                    "wallpaper: could not list windows above wallpaper on monitor {}",
+                    "Hushwall: could not list windows above the desktop on monitor {}",
                     display.display_id
                 );
                 continue;

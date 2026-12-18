@@ -5,7 +5,8 @@ use std::{
 
 /// V2's requested maximum composition/presentation cadence.
 pub const TARGET_FPS: u32 = 30;
-const APP_DATA_NAME: &str = "LiveWallpaperEngine";
+const APP_DATA_NAME: &str = "Hushwall";
+const LEGACY_APP_DATA_NAME: &str = "LiveWallpaperEngine";
 
 /// Shared fit behavior used by native platform renderers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +79,11 @@ impl AppData {
 
     pub fn load_settings(&self) -> io::Result<AppSettings> {
         match fs::read_to_string(&self.settings_file) {
-            Ok(contents) => Ok(parse_settings(&contents)),
+            Ok(contents) => {
+                let mut settings = parse_settings(&contents);
+                self.retarget_migrated_video(&mut settings);
+                Ok(settings)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AppSettings::default()),
             Err(error) => Err(error),
         }
@@ -154,40 +159,86 @@ impl AppData {
         }
         unreachable!("the numbered library filename space is exhausted")
     }
+
+    fn retarget_migrated_video(&self, settings: &mut AppSettings) {
+        let Some(legacy_root) = self
+            .root
+            .parent()
+            .map(|parent| parent.join(LEGACY_APP_DATA_NAME))
+        else {
+            return;
+        };
+        let Some(legacy_video) = settings
+            .last_video
+            .as_ref()
+            .and_then(|path| path.strip_prefix(&legacy_root).ok())
+        else {
+            return;
+        };
+        let migrated_video = self.root.join(legacy_video);
+        if migrated_video.is_file() {
+            settings.last_video = Some(migrated_video);
+        }
+    }
 }
 
 fn app_data_root() -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     if let Some(home) = env::var_os("HOME") {
-        return Ok(PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join(APP_DATA_NAME));
+        return app_data_root_at(
+            &PathBuf::from(home)
+                .join("Library")
+                .join("Application Support"),
+        );
     }
 
     #[cfg(target_os = "windows")]
     if let Some(local_data) = env::var_os("LOCALAPPDATA") {
-        return Ok(PathBuf::from(local_data).join(APP_DATA_NAME));
+        return app_data_root_at(&PathBuf::from(local_data));
     }
 
     #[cfg(target_os = "linux")]
     if let Some(xdg_data) = env::var_os("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(xdg_data).join(APP_DATA_NAME));
+        return app_data_root_at(&PathBuf::from(xdg_data));
     }
 
     if let Some(home) = env::var_os("HOME") {
-        return Ok(PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join(APP_DATA_NAME));
+        return app_data_root_at(&PathBuf::from(home).join(".local").join("share"));
     }
     if let Some(profile) = env::var_os("USERPROFILE") {
-        return Ok(PathBuf::from(profile)
-            .join("AppData")
-            .join("Local")
-            .join(APP_DATA_NAME));
+        return app_data_root_at(&PathBuf::from(profile).join("AppData").join("Local"));
     }
-    Ok(env::current_dir()?.join(APP_DATA_NAME))
+    app_data_root_at(&env::current_dir()?)
+}
+
+fn app_data_root_at(parent: &Path) -> io::Result<PathBuf> {
+    let root = parent.join(APP_DATA_NAME);
+    let legacy_root = parent.join(LEGACY_APP_DATA_NAME);
+    if fs::symlink_metadata(&legacy_root).is_ok_and(|metadata| metadata.is_dir()) {
+        // Keep the old tree in place so any absolute paths held by older app versions
+        // remain valid while the settings path is moved to the new directory.
+        copy_missing_legacy_data(&legacy_root, &root)?;
+    }
+    Ok(root)
+}
+
+fn copy_missing_legacy_data(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() && (destination_path.is_dir() || !destination_path.exists()) {
+            copy_missing_legacy_data(&source_path, &destination_path)?;
+        } else if file_type.is_file() && !destination_path.exists() {
+            fs::copy(source_path, destination_path)?;
+        }
+    }
+    Ok(())
 }
 
 fn is_mp4(path: &Path) -> bool {
