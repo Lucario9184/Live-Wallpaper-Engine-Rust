@@ -21,21 +21,22 @@
 - V3 step 3: added scaling and rotation controls, pause-on-battery and launch-at-login settings, and monitor-change handling. macOS applies scaling/rotation to each player layer and rebuilds desktop windows when screens change. Windows applies scaling to Media Engine output, updates the wallpaper bounds on display changes, and saves rotation selection; its native Media Engine path has no per-wallpaper rotation control, so the image itself does not rotate. The macOS controls were build-checked; the user's manual report confirms the scaling/rotation checkmark fix. Windows-specific code is not compiled here.
 - macOS menu checkmark fix: scaling and rotation selections now set the selected menu item on and all sibling choices off; launch-time checkmarks initialize from saved settings. Pause-on-battery and launch-at-login already set their own toggle states directly and did not share this bug. Release build passes; the user manually confirmed the checkmark fix on their Mac.
 - macOS release build: `cargo build --release -p wallpaper --offline` succeeds. This confirms compilation only.
+- macOS audio isolation: startup and video switching now build `AVPlayerItem` from an `AVMutableComposition` containing only the source video track. The player item has no audio track to decode; audio output remains muted as a secondary safeguard. Release build passes. This change's loop behavior was not confirmed in the runtime attempt below.
 - V2 Windows: added WinEvent foreground/window hooks, WTS lock notifications, and registered AC/battery, Battery Saver, and display-state notifications. The intended response is to pause Media Foundation and hide the wallpaper HWND; the code is not Windows-compiled or runtime-tested here.
-- A real-video run in this command environment created the looper and called `play()`, then exited because `NSScreen.screens` returned zero screens. This environment limitation does not replace or invalidate the user's separate Mac manual verification report.
+- Real-MP4 run after audio isolation: the release app initialized media and entered its AppKit event loop on a display. It paused because windows covered the desktop and the Mac was on battery; it later resumed and paused again. The run was interrupted before the loop-confirmation event, so looping after this change is not confirmed.
 
 ## In progress
 
 - V1–V3 implementation steps are complete and committed. The user manually tested the listed V1–V3 behavior on their Mac; Windows remains untested.
+- macOS video-only player-item change is implemented and release-build checked; post-change looping still needs a run with pause blockers clear.
 - Windows FPS capping is unresolved: the integrated Media Engine API exposes no direct maximum-frame-rate control.
 
 ## Next
 
-1. Prevent audio decoding; playback is muted, but the audio track is likely still decoded.
-2. Replace the deprecated `videoCompositionWithPropertiesOfAsset` calls.
-3. Measure 1080p30 RAM, CPU, GPU use, and actual cadence on macOS.
-4. Complete V4 packaging.
-5. Test Windows on Windows 10/11, including Windows 11 24H2.
+1. Replace deprecated AVFoundation track-discovery and `videoCompositionWithPropertiesOfAsset` calls.
+2. Measure 1080p30 RAM, CPU, GPU use, and actual cadence on macOS.
+3. Complete V4 packaging.
+4. Test Windows on Windows 10/11, including Windows 11 24H2.
 
 ## Known bugs and limitations
 
@@ -47,11 +48,12 @@
 - Windows cross-target compilation and Windows 10/11/24H2 runtime behavior have not been verified here.
 - Without Accessibility permission, workspace activation/deactivation, hide/unhide, termination, and Space notifications re-check coverage. A minimize or close within an app that stays active still needs Accessibility notification support; this limitation remains.
 - CPU/GPU/private-RAM targets have not been measured. The <80 MB private RAM, <2% of one CPU core, and <5% GPU figures are targets only.
-- Audio output is muted, but the player setup does not explicitly disable audio tracks; audio is likely still decoded. The goal is to avoid audio decoding entirely.
+- macOS now creates player items from video-only compositions. The real-MP4 run after this change did not reach a loop confirmation because V2 pause conditions repeatedly stopped playback.
+- Windows remains on Media Engine forced mute. Its stream-selection API promises deselection from playback, but does not guarantee that an audio decoder is never loaded; no Windows code was changed. Windows remains uncompiled and untested. See [Microsoft's SetStreamSelection documentation](https://learn.microsoft.com/en-us/windows/win32/api/mfmediaengine/nf-mfmediaengine-imfmediaengineex-setstreamselection).
 - AVFoundation and Media Foundation manage decoder selection; the current code requests native/D3D11 presentation but does not prove hardware decoding for every codec/device.
 - The Windows Media Engine integration does not currently expose a documented direct maximum-frame-rate control. Do not change playback speed to imitate an FPS cap or claim one without verification.
 - The macOS 30 FPS AVVideoComposition frame-duration setting is compile-checked only. Actual cadence and RAM/CPU/GPU use have not been measured.
-- Two deprecated `videoCompositionWithPropertiesOfAsset` calls remain in the macOS backend.
+- The macOS release build currently emits three deprecation warnings: two `videoCompositionWithPropertiesOfAsset` calls and one `tracksWithMediaType` call used to select only the video track.
 - Windows source has not been compiled because this environment has no Windows target standard library (`cargo check --target x86_64-pc-windows-msvc --offline` reports missing `std` and `core`). The host workspace build does not compile the Windows-only native module.
 - Windows Media Engine V2 currently pauses/resumes on events but has no 30 FPS cap. Its documented `MF_TOPOLOGY_PLAYBACK_FRAMERATE` setting describes monitor refresh for a topology, not a Media Engine playback cap.
 

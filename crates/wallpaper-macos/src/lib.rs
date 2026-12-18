@@ -33,8 +33,9 @@ mod native {
     };
     use objc2_av_foundation::{
         AVLayerVideoGravityResize, AVLayerVideoGravityResizeAspect,
-        AVLayerVideoGravityResizeAspectFill, AVMutableVideoComposition, AVPlayerItem,
-        AVPlayerLayer, AVPlayerLooper, AVQueuePlayer, AVURLAsset,
+        AVLayerVideoGravityResizeAspectFill, AVMediaTypeVideo, AVMutableComposition,
+        AVMutableVideoComposition, AVPlayerItem, AVPlayerLayer, AVPlayerLooper, AVQueuePlayer,
+        AVURLAsset,
     };
     use objc2_core_foundation::CGAffineTransform;
     use objc2_core_media::CMTime as AvCMTime;
@@ -284,13 +285,15 @@ mod native {
         let main_thread = MainThreadMarker::new()
             .ok_or_else(|| BackendError::new("wallpaper setup must run on the main thread"))?;
         let video_url = file_url(&config.video_path)?;
-        let asset =
+        let source_asset =
             unsafe { AVURLAsset::URLAssetWithURL_options(&*video_url.cast::<NSURL>(), None) };
-        let item = unsafe { AVPlayerItem::playerItemWithAsset(&asset, main_thread) };
+        let video_asset = video_only_composition(&source_asset)?;
+        let item = unsafe { AVPlayerItem::playerItemWithAsset(&video_asset, main_thread) };
 
         // Constrain AVFoundation's composed output cadence without changing playback speed.
-        let composition =
-            unsafe { AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&asset) };
+        let composition = unsafe {
+            AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&video_asset)
+        };
         let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
         unsafe {
             composition.setFrameDuration(frame_duration);
@@ -364,6 +367,39 @@ mod native {
         unsafe { msg_send![ns_app, run] }
         drop(runtime);
         Ok(())
+    }
+
+    fn video_only_composition(
+        source_asset: &AVURLAsset,
+    ) -> Result<Retained<AVMutableComposition>, BackendError> {
+        let video_type = unsafe { AVMediaTypeVideo }
+            .ok_or_else(|| BackendError::new("AVFoundation video media type is unavailable"))?;
+        let video_tracks = unsafe { source_asset.tracksWithMediaType(video_type) };
+        let video_track = video_tracks
+            .firstObject()
+            .ok_or_else(|| BackendError::new("MP4 contains no video track"))?;
+        let time_range = unsafe { video_track.timeRange() };
+        let video_asset = unsafe { AVMutableComposition::composition() };
+        let composition_track = unsafe {
+            video_asset.addMutableTrackWithMediaType_preferredTrackID(
+                video_type,
+                objc2_core_media::kCMPersistentTrackID_Invalid,
+            )
+        }
+        .ok_or_else(|| BackendError::new("create video-only composition track failed"))?;
+        unsafe {
+            composition_track.insertTimeRange_ofTrack_atTime_error(
+                time_range,
+                &video_track,
+                AvCMTime::new(0, 1),
+            )
+        }
+        .map_err(|error| {
+            BackendError::new(format!(
+                "insert MP4 video track into silent composition: {error}"
+            ))
+        })?;
+        Ok(video_asset)
     }
 
     fn create_wallpaper_windows(
@@ -917,12 +953,21 @@ mod native {
                     return;
                 }
             };
-            let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&*url.cast::<NSURL>(), None) };
-            let item = unsafe {
-                AVPlayerItem::playerItemWithAsset(&asset, MainThreadMarker::new().unwrap())
+            let source_asset =
+                unsafe { AVURLAsset::URLAssetWithURL_options(&*url.cast::<NSURL>(), None) };
+            let video_asset = match video_only_composition(&source_asset) {
+                Ok(asset) => asset,
+                Err(error) => {
+                    eprintln!("wallpaper: create video-only composition failed: {error}");
+                    return;
+                }
             };
-            let composition =
-                unsafe { AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&asset) };
+            let item = unsafe {
+                AVPlayerItem::playerItemWithAsset(&video_asset, MainThreadMarker::new().unwrap())
+            };
+            let composition = unsafe {
+                AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&video_asset)
+            };
             let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
             unsafe {
                 composition.setFrameDuration(frame_duration);
