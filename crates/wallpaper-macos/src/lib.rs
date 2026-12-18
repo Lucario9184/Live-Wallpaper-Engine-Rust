@@ -41,6 +41,7 @@ mod native {
     use objc2_core_media::CMTime as AvCMTime;
     use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
     use objc2_quartz_core::CALayer;
+    use objc2_service_management::{SMAppService, SMAppServiceStatus};
     use std::{
         ffi::{CStr, CString, c_char, c_void},
         os::unix::ffi::OsStrExt,
@@ -289,6 +290,12 @@ mod native {
 
         let main_thread = MainThreadMarker::new()
             .ok_or_else(|| BackendError::new("wallpaper setup must run on the main thread"))?;
+        if let Err(error) = remove_legacy_launch_agent() {
+            eprintln!("wallpaper: remove legacy launch-at-login item failed: {error}");
+        }
+        let mut settings = config.settings.clone();
+        settings.launch_at_login = launch_at_login_enabled();
+
         let video_url = file_url(&config.video_path)?;
         let source_asset =
             unsafe { AVURLAsset::URLAssetWithURL_options(&*video_url.cast::<NSURL>(), None) };
@@ -311,7 +318,7 @@ mod native {
         // is not an AVPlayerLooper initializer. Retain the looper through the event loop.
         let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &item) };
 
-        let wallpaper_windows = create_wallpaper_windows(&player, &config.settings)?;
+        let wallpaper_windows = create_wallpaper_windows(&player, &settings)?;
 
         // Show the wallpaper and start its player before taking the initial power and
         // coverage snapshot, so an empty desktop is not mistaken for a blocker.
@@ -324,7 +331,7 @@ mod native {
             wallpaper_windows.player_layers,
             looper,
             config.app_data.clone(),
-            config.settings.clone(),
+            settings.clone(),
             config.video_path.clone(),
         ));
         let runtime_ptr = runtime.as_mut() as *mut RuntimeState;
@@ -332,7 +339,7 @@ mod native {
             .app_data
             .library_videos()
             .map_err(|error| BackendError::new(format!("read wallpaper video library: {error}")))?;
-        let menu = MacMenu::new(main_thread, runtime_ptr, &library_videos, &config.settings)?;
+        let menu = MacMenu::new(main_thread, runtime_ptr, &library_videos, &settings)?;
         runtime.pause_menu_item = Retained::as_ptr(&menu.pause_item);
         runtime.pause_battery_menu_item = Retained::as_ptr(&menu.pause_battery_item);
         runtime.launch_login_menu_item = Retained::as_ptr(&menu.launch_login_item);
@@ -674,38 +681,45 @@ mod native {
         }
     }
 
-    fn set_launch_agent(enabled: bool) -> std::io::Result<()> {
+    fn legacy_launch_agent_path() -> std::io::Result<PathBuf> {
         let home = std::env::var_os("HOME")
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is not set"))?;
-        let agent_path = PathBuf::from(home)
+        Ok(PathBuf::from(home)
             .join("Library")
             .join("LaunchAgents")
-            .join("com.livewallpaper.engine.plist");
-        if !enabled {
-            return match std::fs::remove_file(agent_path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            };
-        }
-
-        let executable = std::env::current_exe()?;
-        let executable = xml_escape(&executable.to_string_lossy());
-        let contents = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.livewallpaper.engine</string><key>ProgramArguments</key><array><string>{executable}</string></array><key>RunAtLoad</key><true/></dict></plist>\n"
-        );
-        let parent = agent_path.parent().expect("LaunchAgents path has a parent");
-        std::fs::create_dir_all(parent)?;
-        std::fs::write(agent_path, contents)
+            .join("com.livewallpaper.engine.plist"))
     }
 
-    fn xml_escape(value: &str) -> String {
-        value
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;")
+    fn remove_legacy_launch_agent() -> std::io::Result<()> {
+        match std::fs::remove_file(legacy_launch_agent_path()?) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn launch_at_login_enabled() -> bool {
+        unsafe { SMAppService::mainAppService().status() == SMAppServiceStatus::Enabled }
+    }
+
+    fn set_launch_at_login(enabled: bool) -> Result<SMAppServiceStatus, String> {
+        remove_legacy_launch_agent()
+            .map_err(|error| format!("remove legacy LaunchAgent plist: {error}"))?;
+
+        let service = unsafe { SMAppService::mainAppService() };
+        let result = unsafe {
+            if enabled {
+                service.registerAndReturnError()
+            } else {
+                service.unregisterAndReturnError()
+            }
+        };
+        let status = unsafe { service.status() };
+        match result {
+            Ok(()) => Ok(status),
+            Err(_error) if (status == SMAppServiceStatus::Enabled) == enabled => Ok(status),
+            Err(error) => Err(format!("{error:?} (Service Management status: {status:?})")),
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -975,9 +989,10 @@ mod native {
         }
 
         fn toggle_launch_at_login(&mut self) {
-            let enabled = !self.settings.launch_at_login;
-            match set_launch_agent(enabled) {
-                Ok(()) => {
+            let requested_enabled = !launch_at_login_enabled();
+            match set_launch_at_login(requested_enabled) {
+                Ok(status) => {
+                    let enabled = status == SMAppServiceStatus::Enabled;
                     self.settings.launch_at_login = enabled;
                     if !self.launch_login_menu_item.is_null() {
                         unsafe { &*self.launch_login_menu_item }.setState(if enabled {
@@ -987,13 +1002,29 @@ mod native {
                         });
                     }
                     self.save_settings();
-                    eprintln!(
-                        "wallpaper: launch at login {}",
-                        if enabled { "enabled" } else { "disabled" }
-                    );
+                    if enabled == requested_enabled {
+                        eprintln!(
+                            "wallpaper: launch at login {}",
+                            if enabled { "enabled" } else { "disabled" }
+                        );
+                    } else {
+                        eprintln!(
+                            "wallpaper: launch-at-login status is {status:?}; update it in System Settings → Login Items"
+                        );
+                    }
                 }
                 Err(error) => {
-                    eprintln!("wallpaper: change launch-at-login setting failed: {error}")
+                    let enabled = launch_at_login_enabled();
+                    self.settings.launch_at_login = enabled;
+                    if !self.launch_login_menu_item.is_null() {
+                        unsafe { &*self.launch_login_menu_item }.setState(if enabled {
+                            NSControlStateValueOn
+                        } else {
+                            NSControlStateValueOff
+                        });
+                    }
+                    self.save_settings();
+                    eprintln!("wallpaper: change launch-at-login setting failed: {error}");
                 }
             }
         }

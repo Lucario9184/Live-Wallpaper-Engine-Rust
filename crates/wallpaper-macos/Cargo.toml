@@ -60,3 +60,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString",
     "NSURL",
 ] }
+objc2-service-management = { version = "0.3.2", default-features = false, features = [
+    "SMAppService",
+    "objc2",
+    "objc2-foundation",
+] }
