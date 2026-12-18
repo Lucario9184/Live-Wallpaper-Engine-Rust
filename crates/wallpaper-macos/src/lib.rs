@@ -25,11 +25,12 @@ mod native {
         encode::{Encode, Encoding},
         msg_send,
         rc::Retained,
-        runtime::{AnyClass, AnyObject},
+        runtime::{AnyClass, AnyObject, ProtocolObject},
     };
     use objc2_app_kit::{
-        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem,
-        NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem, NSWindow,
+        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu,
+        NSMenuDelegate, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem,
+        NSWindow,
     };
     use objc2_av_foundation::{
         AVLayerVideoGravityResize, AVLayerVideoGravityResizeAspect,
@@ -294,20 +295,15 @@ mod native {
             eprintln!("Hushwall: remove legacy launch-at-login item failed: {error}");
         }
         let mut settings = config.settings.clone();
-        if settings.launch_at_login && !launch_at_login_enabled() {
-            match set_launch_at_login(true) {
-                Ok(status) if status == SMAppServiceStatus::Enabled => {
-                    eprintln!("Hushwall: restored launch-at-login registration for this app bundle")
-                }
-                Ok(status) => eprintln!(
-                    "Hushwall: launch-at-login registration needs attention for this app bundle (status: {status:?})"
-                ),
-                Err(error) => eprintln!(
+        if settings.launch_at_login && launch_at_login_status() == SMAppServiceStatus::NotRegistered
+        {
+            if let Err(error) = set_launch_at_login(true) {
+                eprintln!(
                     "Hushwall: could not restore launch-at-login registration for this app bundle: {error}"
-                ),
+                );
             }
         }
-        settings.launch_at_login = launch_at_login_enabled();
+        settings.launch_at_login = launch_at_login_status() == SMAppServiceStatus::Enabled;
 
         let video_url = file_url(&config.video_path)?;
         let source_asset =
@@ -711,28 +707,31 @@ mod native {
         }
     }
 
-    fn launch_at_login_enabled() -> bool {
-        unsafe { SMAppService::mainAppService().status() == SMAppServiceStatus::Enabled }
+    fn launch_at_login_status() -> SMAppServiceStatus {
+        unsafe { SMAppService::mainAppService().status() }
     }
 
-    fn set_launch_at_login(enabled: bool) -> Result<SMAppServiceStatus, String> {
+    fn launch_at_login_title(status: SMAppServiceStatus) -> &'static str {
+        if status == SMAppServiceStatus::RequiresApproval {
+            "Launch at Login — Needs approval in System Settings"
+        } else {
+            "Launch at Login"
+        }
+    }
+
+    fn set_launch_at_login(enabled: bool) -> Result<(), String> {
         remove_legacy_launch_agent()
             .map_err(|error| format!("remove legacy LaunchAgent plist: {error}"))?;
 
         let service = unsafe { SMAppService::mainAppService() };
-        let result = unsafe {
+        unsafe {
             if enabled {
                 service.registerAndReturnError()
             } else {
                 service.unregisterAndReturnError()
             }
-        };
-        let status = unsafe { service.status() };
-        match result {
-            Ok(()) => Ok(status),
-            Err(_error) if (status == SMAppServiceStatus::Enabled) == enabled => Ok(status),
-            Err(error) => Err(format!("{error:?} (Service Management status: {status:?})")),
         }
+        .map_err(|error| format!("{error:?}"))
     }
 
     #[derive(Clone, Copy)]
@@ -1002,43 +1001,37 @@ mod native {
         }
 
         fn toggle_launch_at_login(&mut self) {
-            let requested_enabled = !launch_at_login_enabled();
-            match set_launch_at_login(requested_enabled) {
-                Ok(status) => {
-                    let enabled = status == SMAppServiceStatus::Enabled;
-                    self.settings.launch_at_login = enabled;
-                    if !self.launch_login_menu_item.is_null() {
-                        unsafe { &*self.launch_login_menu_item }.setState(if enabled {
-                            NSControlStateValueOn
-                        } else {
-                            NSControlStateValueOff
-                        });
-                    }
-                    self.save_settings();
-                    if enabled == requested_enabled {
-                        eprintln!(
-                            "Hushwall: launch at login {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        );
-                    } else {
-                        eprintln!(
-                            "Hushwall: launch-at-login status is {status:?}; update it in System Settings → Login Items"
-                        );
-                    }
-                }
-                Err(error) => {
-                    let enabled = launch_at_login_enabled();
-                    self.settings.launch_at_login = enabled;
-                    if !self.launch_login_menu_item.is_null() {
-                        unsafe { &*self.launch_login_menu_item }.setState(if enabled {
-                            NSControlStateValueOn
-                        } else {
-                            NSControlStateValueOff
-                        });
-                    }
-                    self.save_settings();
-                    eprintln!("Hushwall: change launch-at-login setting failed: {error}");
-                }
+            let was_enabled = launch_at_login_status() == SMAppServiceStatus::Enabled;
+            let operation = set_launch_at_login(!was_enabled);
+            let status = launch_at_login_status();
+            self.set_launch_at_login_menu_status(status);
+            self.save_settings();
+
+            if let Err(error) = operation {
+                eprintln!(
+                    "Hushwall: change launch-at-login setting failed: {error} (status: {status:?})"
+                );
+            } else {
+                eprintln!("Hushwall: launch-at-login status after toggle: {status:?}");
+            }
+        }
+
+        fn refresh_launch_at_login_menu(&mut self) {
+            self.set_launch_at_login_menu_status(launch_at_login_status());
+        }
+
+        fn set_launch_at_login_menu_status(&mut self, status: SMAppServiceStatus) {
+            let enabled = status == SMAppServiceStatus::Enabled;
+            self.settings.launch_at_login = enabled;
+            if !self.launch_login_menu_item.is_null() {
+                let item = unsafe { &*self.launch_login_menu_item };
+                item.setState(if enabled {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                let title = NSString::from_str(launch_at_login_title(status));
+                item.setTitle(&title);
             }
         }
 
@@ -1283,6 +1276,16 @@ mod native {
 
         unsafe impl NSObjectProtocol for MenuTarget {}
 
+        unsafe impl NSMenuDelegate for MenuTarget {
+            #[unsafe(method(menuWillOpen:))]
+            #[allow(non_snake_case)]
+            fn menuWillOpen(&self, _menu: &NSMenu) {
+                if let Some(runtime) = unsafe { self.ivars().runtime.get().as_mut() } {
+                    runtime.refresh_launch_at_login_menu();
+                }
+            }
+        }
+
         impl MenuTarget {
             #[unsafe(method(togglePause:))]
             fn toggle_pause(&self, _sender: &AnyObject) {
@@ -1349,6 +1352,11 @@ mod native {
                 if let Some(runtime) = unsafe { self.ivars().runtime.get().as_mut() } {
                     runtime.toggle_launch_at_login();
                 }
+            }
+
+            #[unsafe(method(openLoginItems:))]
+            fn open_login_items(&self, _sender: &AnyObject) {
+                unsafe { SMAppService::openSystemSettingsLoginItems() };
             }
 
             #[unsafe(method(quit:))]
@@ -1501,13 +1509,24 @@ mod native {
             } else {
                 NSControlStateValueOff
             });
-            let launch_login_item =
-                Self::action_item(mtm, "Launch at Login", sel!(toggleLaunchAtLogin:), &target);
-            launch_login_item.setState(if settings.launch_at_login {
+            let launch_status = launch_at_login_status();
+            let launch_login_item = Self::action_item(
+                mtm,
+                launch_at_login_title(launch_status),
+                sel!(toggleLaunchAtLogin:),
+                &target,
+            );
+            launch_login_item.setState(if launch_status == SMAppServiceStatus::Enabled {
                 NSControlStateValueOn
             } else {
                 NSControlStateValueOff
             });
+            let open_login_items_item = Self::action_item(
+                mtm,
+                "Open Login Items in System Settings…",
+                sel!(openLoginItems:),
+                &target,
+            );
 
             let quit_item = Self::action_item(mtm, "Quit Hushwall", sel!(quit:), &target);
             menu.addItem(&choose_item);
@@ -1519,8 +1538,10 @@ mod native {
             menu.addItem(&pause_item);
             menu.addItem(&pause_battery_item);
             menu.addItem(&launch_login_item);
+            menu.addItem(&open_login_items_item);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             menu.addItem(&quit_item);
+            menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
             status_item.setMenu(Some(&menu));
 
             Ok(Self {
