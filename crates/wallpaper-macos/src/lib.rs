@@ -167,6 +167,11 @@ mod native {
         player_layers: Vec<Retained<AVPlayerLayer>>,
     }
 
+    struct VideoOnlyAsset {
+        composition: Retained<AVMutableComposition>,
+        nominal_frame_rate: f32,
+    }
+
     #[derive(Clone, Debug, PartialEq)]
     struct CoveringWindow {
         owner: String,
@@ -288,15 +293,13 @@ mod native {
         let source_asset =
             unsafe { AVURLAsset::URLAssetWithURL_options(&*video_url.cast::<NSURL>(), None) };
         let video_asset = video_only_composition(&source_asset)?;
-        let item = unsafe { AVPlayerItem::playerItemWithAsset(&video_asset, main_thread) };
-
-        // Constrain AVFoundation's composed output cadence without changing playback speed.
-        let composition = video_composition_for_asset(&video_asset)?;
-        let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
-        unsafe {
-            composition.setFrameDuration(frame_duration);
-            item.setVideoComposition(Some(&composition));
-        }
+        let item =
+            unsafe { AVPlayerItem::playerItemWithAsset(&video_asset.composition, main_thread) };
+        apply_frame_rate_cap_if_needed(
+            &video_asset.composition,
+            &item,
+            video_asset.nominal_frame_rate,
+        )?;
 
         let items = NSArray::<AVPlayerItem>::new();
         let player = unsafe { AVQueuePlayer::queuePlayerWithItems(&items, main_thread) };
@@ -367,9 +370,7 @@ mod native {
         Ok(())
     }
 
-    fn video_only_composition(
-        source_asset: &AVURLAsset,
-    ) -> Result<Retained<AVMutableComposition>, BackendError> {
+    fn video_only_composition(source_asset: &AVURLAsset) -> Result<VideoOnlyAsset, BackendError> {
         let video_type = unsafe { AVMediaTypeVideo }
             .ok_or_else(|| BackendError::new("AVFoundation video media type is unavailable"))?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -404,7 +405,9 @@ mod native {
                                             )
                                         };
                                         match inserted {
-                                            Ok(()) => Ok(video_asset),
+                                            Ok(()) => Ok((video_asset, unsafe {
+                                                video_track.nominalFrameRate()
+                                            })),
                                             Err(_) => Err(
                                                 "insert video track into silent composition failed",
                                             ),
@@ -415,13 +418,69 @@ mod native {
                         },
                     }
                 };
-                send_retained_av_object(&sender, result);
+                send_video_only_asset(&sender, result);
             },
         );
         unsafe {
             source_asset.loadTracksWithMediaType_completionHandler(video_type, &completion);
         }
-        receive_retained_av_object(receiver, "load MP4 video track")
+        receive_video_only_asset(receiver)
+    }
+
+    fn send_video_only_asset(
+        sender: &std::sync::mpsc::SyncSender<Result<(usize, f32), &'static str>>,
+        result: Result<(Retained<AVMutableComposition>, f32), &'static str>,
+    ) {
+        let result = result.map(|(composition, frame_rate)| {
+            (Retained::into_raw(composition) as usize, frame_rate)
+        });
+        if let Err(send_error) = sender.send(result)
+            && let Ok((raw, _)) = send_error.0
+        {
+            // SAFETY: The pointer was converted from a retained object above and
+            // the receiver has gone away, so reclaim its +1 retain count here.
+            drop(unsafe { Retained::<AVMutableComposition>::from_raw(raw as *mut _) });
+        }
+    }
+
+    fn receive_video_only_asset(
+        receiver: std::sync::mpsc::Receiver<Result<(usize, f32), &'static str>>,
+    ) -> Result<VideoOnlyAsset, BackendError> {
+        let (raw, nominal_frame_rate) = receiver
+            .recv()
+            .map_err(|_| BackendError::new("load MP4 video track completion handler disconnected"))?
+            .map_err(|error| BackendError::new(error))?;
+        // SAFETY: The completion handler sent this pointer only after converting
+        // a +1 retained AVMutableComposition to a raw pointer.
+        let composition = unsafe { Retained::<AVMutableComposition>::from_raw(raw as *mut _) }
+            .ok_or_else(|| BackendError::new("load MP4 video track returned nil composition"))?;
+        Ok(VideoOnlyAsset {
+            composition,
+            nominal_frame_rate,
+        })
+    }
+
+    fn apply_frame_rate_cap_if_needed(
+        asset: &AVMutableComposition,
+        item: &AVPlayerItem,
+        nominal_frame_rate: f32,
+    ) -> Result<(), BackendError> {
+        // AVVideoComposition renders composed frames at frameDuration. Skip that
+        // per-frame compositor path when the source already fits the 30 FPS cap.
+        // Keep the cap for unknown frame rates as a conservative fallback.
+        if nominal_frame_rate.is_finite()
+            && nominal_frame_rate > 0.0
+            && nominal_frame_rate <= TARGET_FPS as f32
+        {
+            return Ok(());
+        }
+        let composition = video_composition_for_asset(asset)?;
+        let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
+        unsafe {
+            composition.setFrameDuration(frame_duration);
+            item.setVideoComposition(Some(&composition));
+        }
+        Ok(())
     }
 
     fn video_composition_for_asset(
@@ -1037,21 +1096,18 @@ mod native {
                 }
             };
             let item = unsafe {
-                AVPlayerItem::playerItemWithAsset(&video_asset, MainThreadMarker::new().unwrap())
+                AVPlayerItem::playerItemWithAsset(
+                    &video_asset.composition,
+                    MainThreadMarker::new().unwrap(),
+                )
             };
-            let composition = match video_composition_for_asset(&video_asset) {
-                Ok(composition) => composition,
-                Err(error) => {
-                    eprintln!(
-                        "wallpaper: create video composition for selected video failed: {error}"
-                    );
-                    return;
-                }
-            };
-            let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
-            unsafe {
-                composition.setFrameDuration(frame_duration);
-                item.setVideoComposition(Some(&composition));
+            if let Err(error) = apply_frame_rate_cap_if_needed(
+                &video_asset.composition,
+                &item,
+                video_asset.nominal_frame_rate,
+            ) {
+                eprintln!("wallpaper: configure selected video frame rate failed: {error}");
+                return;
             }
 
             let player = unsafe { &*(self.player as *const AVQueuePlayer) };
