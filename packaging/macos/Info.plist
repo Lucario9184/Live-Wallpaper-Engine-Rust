@@ -7,9 +7,11 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.livewallpaper.engine</string>
 	<key>CFBundleName</key>
-	<string>Live Wallpaper Engine</string>
+	<string>Hushwall</string>
 	<key>CFBundleDisplayName</key>
-	<string>Live Wallpaper Engine</string>
+	<string>Hushwall</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon.icns</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

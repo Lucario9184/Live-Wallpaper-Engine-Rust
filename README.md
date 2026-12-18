@@ -1,6 +1,6 @@
-# Live Wallpaper Engine
+# Hushwall
 
-A native Rust live wallpaper engine for macOS 13+ and Windows 10/11. It plays a looping MP4 behind desktop icons and provides native menu-bar/tray controls, a local video library, and power-saving pause rules.
+A native Rust live wallpaper engine for macOS 13+ and Windows 10/11. Hushwall plays a looping MP4 behind desktop icons and provides native menu-bar/tray controls, a local video library, and power-saving pause rules.
 
 ## Build and use
 
@@ -17,12 +17,12 @@ On macOS, create a menu-bar-only `.app` and drag-install `.dmg` with:
 ./scripts/package-macos.sh
 ```
 
-Open `dist/Live Wallpaper Engine.app` or drag it from the disk image to Applications. Later launches without arguments use the last saved video. The native menu can choose or switch videos, pause/resume, set scaling and rotation, toggle battery pause and launch at login, or quit.
+Open `dist/Hushwall.app` or drag it from the disk image to Applications. Later launches without arguments use the last saved video. The native menu can choose or switch videos, pause/resume, set scaling and rotation, toggle battery pause and launch at login, or quit.
 
 For first use from the installed app, pass the video once:
 
 ```sh
-open -a "/Applications/Live Wallpaper Engine.app" --args /path/to/video.mp4
+open -a "/Applications/Hushwall.app" --args /path/to/video.mp4
 ```
 
 ## Known limitations

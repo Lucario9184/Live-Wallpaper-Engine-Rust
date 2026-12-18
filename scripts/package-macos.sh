@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 output_dir="${1:-"$repo_root/dist"}"
-app_name="Live Wallpaper Engine"
+app_name="Hushwall"
 app_bundle="$output_dir/$app_name.app"
 dmg_path="$output_dir/$app_name.dmg"
 
@@ -22,9 +22,10 @@ stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/wallpaper-package.XXXXXX")"
 trap 'rm -rf "$stage_dir"' EXIT
 
 staged_app="$stage_dir/$app_name.app"
-mkdir -p "$staged_app/Contents/MacOS"
+mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
 cp "$binary" "$staged_app/Contents/MacOS/wallpaper"
 cp "$repo_root/packaging/macos/Info.plist" "$staged_app/Contents/Info.plist"
+cp "$repo_root/packaging/macos/AppIcon.icns" "$staged_app/Contents/Resources/AppIcon.icns"
 chmod 755 "$staged_app/Contents/MacOS/wallpaper"
 
 rm -rf "$app_bundle" "$dmg_path"
