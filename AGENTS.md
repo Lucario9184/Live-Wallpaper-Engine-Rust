@@ -20,7 +20,7 @@
 - V3: tray and media library.
 - V4: packaging.
 
-V1 and V2 are the existing playback and power-saving baselines; V3 implementation is complete. On macOS, keep audio out of the AVPlayerItem track graph so audio is not decoded. Do not change Windows audio handling unless no-decode behavior can be guaranteed and compile-checked. Follow the remaining ordered work in `PROGRESS.md`: replace deprecated AVFoundation composition calls, measure 1080p30 resource use and cadence on macOS, then do V4 packaging, followed by Windows testing. Preserve existing playback and pause behavior. Keep platform verification and measured results explicit.
+V1 and V2 are the existing playback and power-saving baselines; V3 implementation is complete. On macOS, keep audio out of the AVPlayerItem track graph so audio is not decoded. Do not change Windows audio handling unless no-decode behavior can be guaranteed and compile-checked. Follow the remaining ordered work in `PROGRESS.md`: measure 1080p30 resource use and cadence on macOS, then do V4 packaging, followed by Windows testing. Preserve existing playback and pause behavior. Keep platform verification and measured results explicit.
 
 ## Engineering notes
 

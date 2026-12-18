@@ -39,7 +39,7 @@ mod native {
     };
     use objc2_core_foundation::CGAffineTransform;
     use objc2_core_media::CMTime as AvCMTime;
-    use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString, NSURL};
+    use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
     use objc2_quartz_core::CALayer;
     use std::{
         ffi::{CStr, CString, c_char, c_void},
@@ -291,9 +291,7 @@ mod native {
         let item = unsafe { AVPlayerItem::playerItemWithAsset(&video_asset, main_thread) };
 
         // Constrain AVFoundation's composed output cadence without changing playback speed.
-        let composition = unsafe {
-            AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&video_asset)
-        };
+        let composition = video_composition_for_asset(&video_asset)?;
         let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
         unsafe {
             composition.setFrameDuration(frame_duration);
@@ -374,32 +372,108 @@ mod native {
     ) -> Result<Retained<AVMutableComposition>, BackendError> {
         let video_type = unsafe { AVMediaTypeVideo }
             .ok_or_else(|| BackendError::new("AVFoundation video media type is unavailable"))?;
-        let video_tracks = unsafe { source_asset.tracksWithMediaType(video_type) };
-        let video_track = video_tracks
-            .firstObject()
-            .ok_or_else(|| BackendError::new("MP4 contains no video track"))?;
-        let time_range = unsafe { video_track.timeRange() };
-        let video_asset = unsafe { AVMutableComposition::composition() };
-        let composition_track = unsafe {
-            video_asset.addMutableTrackWithMediaType_preferredTrackID(
-                video_type,
-                objc2_core_media::kCMPersistentTrackID_Invalid,
-            )
-        }
-        .ok_or_else(|| BackendError::new("create video-only composition track failed"))?;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let completion = RcBlock::new(
+            move |tracks: *mut NSArray<objc2_av_foundation::AVAssetTrack>, error: *mut NSError| {
+                let result = if !error.is_null() {
+                    Err("load MP4 video track failed")
+                } else if tracks.is_null() {
+                    Err("load MP4 video track returned no tracks")
+                } else {
+                    let video_track = unsafe { &*tracks }.firstObject();
+                    match video_track {
+                        None => Err("MP4 contains no video track"),
+                        Some(video_track) => match unsafe { AVMediaTypeVideo } {
+                            None => Err("AVFoundation video media type is unavailable"),
+                            Some(video_type) => {
+                                let video_asset = unsafe { AVMutableComposition::composition() };
+                                let composition_track = unsafe {
+                                    video_asset.addMutableTrackWithMediaType_preferredTrackID(
+                                        video_type,
+                                        objc2_core_media::kCMPersistentTrackID_Invalid,
+                                    )
+                                };
+                                match composition_track {
+                                    None => Err("create video-only composition track failed"),
+                                    Some(composition_track) => {
+                                        let inserted = unsafe {
+                                            composition_track.insertTimeRange_ofTrack_atTime_error(
+                                                video_track.timeRange(),
+                                                &video_track,
+                                                AvCMTime::new(0, 1),
+                                            )
+                                        };
+                                        match inserted {
+                                            Ok(()) => Ok(video_asset),
+                                            Err(_) => Err(
+                                                "insert video track into silent composition failed",
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                };
+                send_retained_av_object(&sender, result);
+            },
+        );
         unsafe {
-            composition_track.insertTimeRange_ofTrack_atTime_error(
-                time_range,
-                &video_track,
-                AvCMTime::new(0, 1),
-            )
+            source_asset.loadTracksWithMediaType_completionHandler(video_type, &completion);
         }
-        .map_err(|error| {
-            BackendError::new(format!(
-                "insert MP4 video track into silent composition: {error}"
-            ))
-        })?;
-        Ok(video_asset)
+        receive_retained_av_object(receiver, "load MP4 video track")
+    }
+
+    fn video_composition_for_asset(
+        asset: &AVMutableComposition,
+    ) -> Result<Retained<AVMutableVideoComposition>, BackendError> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let completion = RcBlock::new(
+            move |composition: *mut AVMutableVideoComposition, error: *mut NSError| {
+                let result = if !error.is_null() || composition.is_null() {
+                    Err("create AVFoundation video composition failed")
+                } else {
+                    unsafe { Retained::retain(composition) }
+                        .ok_or("retain AVFoundation video composition failed")
+                };
+                send_retained_av_object(&sender, result);
+            },
+        );
+        unsafe {
+            AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset_completionHandler(
+                asset,
+                &completion,
+            );
+        }
+        receive_retained_av_object(receiver, "create AVFoundation video composition")
+    }
+
+    fn send_retained_av_object<T: objc2::Message>(
+        sender: &std::sync::mpsc::SyncSender<Result<usize, &'static str>>,
+        result: Result<Retained<T>, &'static str>,
+    ) {
+        let result = result.map(|object| Retained::into_raw(object) as usize);
+        if let Err(send_error) = sender.send(result)
+            && let Ok(raw) = send_error.0
+        {
+            // SAFETY: The pointer was converted from a retained object above and
+            // the receiver has gone away, so reclaim its +1 retain count here.
+            drop(unsafe { Retained::<T>::from_raw(raw as *mut T) });
+        }
+    }
+
+    fn receive_retained_av_object<T: objc2::Message>(
+        receiver: std::sync::mpsc::Receiver<Result<usize, &'static str>>,
+        operation: &str,
+    ) -> Result<Retained<T>, BackendError> {
+        let raw = receiver
+            .recv()
+            .map_err(|_| BackendError::new(format!("{operation} completion handler disconnected")))?
+            .map_err(|error| BackendError::new(error))?;
+        // SAFETY: The completion handler sent this pointer only after converting
+        // a +1 retained AVFoundation object to a raw pointer.
+        unsafe { Retained::<T>::from_raw(raw as *mut T) }
+            .ok_or_else(|| BackendError::new(format!("{operation} returned nil")))
     }
 
     fn create_wallpaper_windows(
@@ -965,8 +1039,14 @@ mod native {
             let item = unsafe {
                 AVPlayerItem::playerItemWithAsset(&video_asset, MainThreadMarker::new().unwrap())
             };
-            let composition = unsafe {
-                AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&video_asset)
+            let composition = match video_composition_for_asset(&video_asset) {
+                Ok(composition) => composition,
+                Err(error) => {
+                    eprintln!(
+                        "wallpaper: create video composition for selected video failed: {error}"
+                    );
+                    return;
+                }
             };
             let frame_duration = unsafe { AvCMTime::new(1, TARGET_FPS as i32) };
             unsafe {
