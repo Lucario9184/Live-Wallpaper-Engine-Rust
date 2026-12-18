@@ -30,17 +30,20 @@
 - Real-MP4 run after audio isolation: the release app initialized media and entered its AppKit event loop on a display. It paused because windows covered the desktop and the Mac was on battery; it later resumed and paused again. The run was interrupted before the loop-confirmation event, so looping after this change is not confirmed.
 - V4 macOS packaging: added a menu-bar-only `.app` bundle (`LSUIElement`), a script that builds the app and drag-to-Applications DMG, a short README, and macOS/Windows GitHub Actions artifact jobs. The macOS release build, Info.plist lint, and DMG creation succeeded on this Mac.
 - V4 macOS runtime check: launched the installed bundle from `/Applications` and saw the saved video render. A temporary `RunAtLoad` LaunchAgent using the packaged executable reached `running` in `launchctl`; the test agent was removed afterward. A full logout/login and the in-app launch-at-login toggle were not tested.
+- Windows compile repair: moved `BOOL` to `windows::core`, added the direct `windows-core` dependency needed by `#[implement]`, imported the missing window-style constants, and removed the unused `MF_DISABLED` import from the CI-reported failure.
 
 ## In progress
 
 - V1–V4 implementation steps are complete and committed. The user manually tested the listed V1–V3 behavior on their Mac; this session also launched the packaged macOS app and tested its executable through a temporary RunAtLoad agent. Windows remains untested.
 - macOS video-only player items, completion-handler migration, and the conditional frame-composition path are release-build checked; runtime behavior and CPU impact after the latest changes remain unverified.
 - Windows FPS capping is unresolved: the integrated Media Engine API exposes no direct maximum-frame-rate control.
+- The Windows compile repair is not compiled locally: this Mac lacks the `x86_64-pc-windows-msvc` standard library, so `cargo check --target x86_64-pc-windows-msvc` fails before compiling the Windows crate.
 
 ## Next
 
-1. Measure post-change 1080p30 RAM, CPU, GPU use, and actual cadence on macOS; compare with the user-reported 3.0% CPU / 29.6 MB baseline.
-2. Test Windows on Windows 10/11, including Windows 11 24H2.
+1. Re-run the GitHub Actions Windows compile-only job to verify the Windows source changes.
+2. Measure post-change 1080p30 RAM, CPU, GPU use, and actual cadence on macOS; compare with the user-reported 3.0% CPU / 29.6 MB baseline.
+3. Test Windows on Windows 10/11, including Windows 11 24H2.
 
 ## Known bugs and limitations
 
@@ -60,7 +63,7 @@
 - The Windows Media Engine integration does not currently expose a documented direct maximum-frame-rate control. Do not change playback speed to imitate an FPS cap or claim one without verification.
 - The macOS 30 FPS AVVideoComposition frame-duration setting is compile-checked only. Actual cadence and RAM/CPU/GPU use have not been measured.
 - The last macOS release build passed with zero warnings after replacing the deprecated AVFoundation composition and track-discovery calls. The conditional frame-composition path has only been compile-checked; the app has not been rerun after this CPU adjustment.
-- Windows source has not been compiled because this environment has no Windows target standard library (`cargo check --target x86_64-pc-windows-msvc --offline` reports missing `std` and `core`). The host workspace build does not compile the Windows-only native module.
+- Windows source still has not been compiled in this environment: `cargo check --offline --target x86_64-pc-windows-msvc -p wallpaper` reports missing `std` and `core` before it reaches the Windows-only native module. The host workspace build does not compile that module.
 - Windows Media Engine V2 currently pauses/resumes on events but has no 30 FPS cap. Its documented `MF_TOPOLOGY_PLAYBACK_FRAMERATE` setting describes monitor refresh for a topology, not a Media Engine playback cap.
 
 ## How to build

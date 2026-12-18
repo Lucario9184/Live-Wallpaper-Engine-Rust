@@ -7,7 +7,7 @@ use std::{
 use wallpaper_core::{AppData, AppSettings, BackendError, ScalingMode, WallpaperConfig};
 use windows::{
     Win32::{
-        Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
@@ -68,8 +68,8 @@ use windows::{
                 EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW,
                 FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
                 GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HWND_BOTTOM,
-                IDI_APPLICATION, IsZoomed, LoadIconW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
-                MF_STRING, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+                IDI_APPLICATION, IsZoomed, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+                OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
                 PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
                 PostThreadMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
                 SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
@@ -77,12 +77,13 @@ use windows::{
                 TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT,
                 WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_LBUTTONUP,
                 WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW,
+                WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_VISIBLE,
             },
         },
     },
     core::{
-        BSTR, Error as WindowsError, IUnknown, Interface, PCWSTR, PWSTR, Result as WindowsResult,
-        implement, w,
+        BOOL, BSTR, Error as WindowsError, IUnknown, Interface, PCWSTR, PWSTR,
+        Result as WindowsResult, implement, w,
     },
 };
 
