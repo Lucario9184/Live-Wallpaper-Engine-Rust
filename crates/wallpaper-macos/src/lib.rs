@@ -575,10 +575,10 @@ mod native {
             layer.setOpaque(true);
             layer.setMasksToBounds(true);
             layer.setContentsScale(backing_scale);
-            let root_caLayer = unsafe { &*(root_layer.cast::<CALayer>()) };
-            root_caLayer.setOpaque(true);
-            root_caLayer.setMasksToBounds(true);
-            root_caLayer.setContentsScale(backing_scale);
+            let root_ca_layer = unsafe { &*(root_layer.cast::<CALayer>()) };
+            root_ca_layer.setOpaque(true);
+            root_ca_layer.setMasksToBounds(true);
+            root_ca_layer.setContentsScale(backing_scale);
             unsafe {
                 let _: () = msg_send![player_layer_ptr, setFrame: frame];
                 let _: () = msg_send![player_layer_ptr, setAutoresizingMask: 18usize];
