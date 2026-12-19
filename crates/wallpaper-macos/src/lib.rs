@@ -316,12 +316,17 @@ mod native {
             unsafe { AVURLAsset::URLAssetWithURL_options(&*video_url.cast::<NSURL>(), None) };
         let video_composition = video_only_composition(&source_asset)?;
         let item = unsafe { AVPlayerItem::playerItemWithAsset(&video_composition, main_thread) };
+        configure_local_playback_item(&item);
 
         let items = NSArray::<AVPlayerItem>::new();
         let player = unsafe { AVQueuePlayer::queuePlayerWithItems(&items, main_thread) };
         unsafe {
             player.setMuted(config.muted);
             player.setPreventsDisplaySleepDuringVideoPlayback(false);
+            // Hushwall only plays local MP4 files: do not wait for buffering and
+            // never hand playback to AirPlay or another external device.
+            player.setAutomaticallyWaitsToMinimizeStalling(false);
+            player.setAllowsExternalPlayback(false);
         }
         // The typed class method is the documented factory; initWithPlayer:templateItem:
         // is not an AVPlayerLooper initializer. Retain the looper through the event loop.
@@ -470,6 +475,12 @@ mod native {
             .ok_or_else(|| BackendError::new("load MP4 video track returned nil composition"))
     }
 
+    fn configure_local_playback_item(item: &AVPlayerItem) {
+        // Local files need very little read-ahead; keep the buffer short so the
+        // player does not decode ahead more than it shows.
+        unsafe { item.setPreferredForwardBufferDuration(1.0) };
+    }
+
     fn create_wallpaper_windows(
         player: &AVQueuePlayer,
         settings: &AppSettings,
@@ -528,6 +539,7 @@ mod native {
                 let _: () = msg_send![window_ptr, setIgnoresMouseEvents: true];
                 let _: () = msg_send![window_ptr, setCollectionBehavior: 17usize];
                 let _: () = msg_send![window_ptr, setOpaque: true];
+                let _: () = msg_send![window_ptr, setHasShadow: false];
                 let _: () = msg_send![window_ptr, setReleasedWhenClosed: false];
             }
 
@@ -545,6 +557,7 @@ mod native {
             if root_layer.is_null() {
                 return Err(BackendError::new("NSView did not create a backing layer"));
             }
+            let backing_scale: f64 = unsafe { msg_send![screen, backingScaleFactor] };
             // setContentView retains the view; balance initWithFrame's ownership here.
             drop(
                 unsafe { Retained::<NSObject>::from_raw(view.cast()) }
@@ -556,6 +569,16 @@ mod native {
             let player_layer_ptr = Retained::as_ptr(&player_layer).cast::<AnyObject>();
             let layer = unsafe { &*(player_layer_ptr.cast::<CALayer>()) };
             layer.setAffineTransform(rotation_transform(settings.rotation_degrees));
+            // The video covers the whole desktop window with no rounded corners,
+            // shadow or transparency, so tell the compositor the layer is opaque
+            // and match the display's pixel density.
+            layer.setOpaque(true);
+            layer.setMasksToBounds(true);
+            layer.setContentsScale(backing_scale);
+            let root_caLayer = unsafe { &*(root_layer.cast::<CALayer>()) };
+            root_caLayer.setOpaque(true);
+            root_caLayer.setMasksToBounds(true);
+            root_caLayer.setContentsScale(backing_scale);
             unsafe {
                 let _: () = msg_send![player_layer_ptr, setFrame: frame];
                 let _: () = msg_send![player_layer_ptr, setAutoresizingMask: 18usize];
@@ -1061,6 +1084,7 @@ mod native {
                     MainThreadMarker::new().unwrap(),
                 )
             };
+            configure_local_playback_item(&item);
 
             let player = unsafe { &*(self.player as *const AVQueuePlayer) };
             if let Some(old_looper) = self.looper.take() {
