@@ -28,6 +28,6 @@ open -a "/Applications/Hushwall.app" --args /path/to/video.mp4
 ## Known limitations
 
 - Windows is untested; Windows rotation is not applied, and Windows has no 30 FPS cap.
-- Only macOS 1080p30 resource use has been measured (user-reported, before the CPU optimization); the targets are not confirmed on Windows.
-- macOS post-optimization CPU use and actual 30 FPS cadence have not yet been measured.
+- macOS plays 60 FPS clips at 60 FPS. The old 30 FPS cap for above-30-FPS clips was removed because the video composition it required used more CPU than it saved.
+- The macOS CPU, energy, and wake-up improvements for 4K60 were measured locally with `top`, not in Activity Monitor. The user's Activity Monitor numbers for the new build are still needed to confirm the targets.
 - The Windows build in CI is compile-only; CI does not run the Windows app.
