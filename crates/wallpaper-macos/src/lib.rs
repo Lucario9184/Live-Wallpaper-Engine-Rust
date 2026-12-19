@@ -16,6 +16,18 @@ impl WallpaperBackend for MacosBackend {
     }
 }
 
+/// Show an MP4-only file picker from the main thread. Works before the app event loop starts.
+#[cfg(target_os = "macos")]
+pub fn pick_video_blocking() -> Option<std::path::PathBuf> {
+    native::pick_video_blocking()
+}
+
+/// Show the no-video alert. Returns true for "Choose Video…", false for "Quit".
+#[cfg(target_os = "macos")]
+pub fn confirm_choose_video() -> bool {
+    native::confirm_choose_video()
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use block2::RcBlock;
@@ -28,7 +40,8 @@ mod native {
         runtime::{AnyClass, AnyObject, ProtocolObject},
     };
     use objc2_app_kit::{
-        NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu,
+        NSAlert, NSAlertFirstButtonReturn, NSApplication, NSControlStateValueOff,
+        NSControlStateValueOn, NSImage, NSMenu,
         NSMenuDelegate, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStatusBar, NSStatusItem,
         NSWindow,
     };
@@ -2266,5 +2279,50 @@ mod native {
             return Err(BackendError::new("NSURL could not create a file URL"));
         }
         Ok(borrowed_url)
+    }
+
+    /// Show an MP4-only picker from the main thread. Also works before the app event loop starts.
+    pub fn pick_video_blocking() -> Option<PathBuf> {
+        let mtm = MainThreadMarker::new()?;
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe {
+            let _: () = msg_send![&*app, setActivationPolicy: 1i64];
+            let _: () = msg_send![&*app, finishLaunching];
+        }
+        let panel = NSOpenPanel::openPanel(mtm);
+        let title = NSString::from_str("Choose a video for Hushwall");
+        let prompt = NSString::from_str("Choose Video");
+        panel.setTitle(Some(&title));
+        panel.setPrompt(Some(&prompt));
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        let mp4 = NSString::from_str("mp4");
+        let types = NSArray::from_slice(&[&*mp4]);
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&types));
+        unsafe {
+            let _: () = msg_send![&*panel, makeKeyAndOrderFront: ptr::null::<AnyObject>()];
+            let _: () = msg_send![&*panel, orderFrontRegardless];
+            let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+        }
+        app.activate();
+        if panel.runModal() != NSModalResponseOK {
+            return None;
+        }
+        let url = panel.URLs().firstObject()?;
+        let path = url.path()?;
+        Some(PathBuf::from(path.to_string()))
+    }
+
+    /// Show the no-video alert. Returns true for "Choose Video…", false for "Quit".
+    pub fn confirm_choose_video() -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str("Hushwall needs a video to start"));
+        alert.addButtonWithTitle(&NSString::from_str("Choose Video…"));
+        alert.addButtonWithTitle(&NSString::from_str("Quit"));
+        alert.runModal() == NSAlertFirstButtonReturn
     }
 }
