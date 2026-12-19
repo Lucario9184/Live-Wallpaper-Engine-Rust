@@ -39,11 +39,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }) {
         last_video.clone()
     } else {
-        app_data
-            .library_videos()?
-            .into_iter()
-            .next()
-            .ok_or("no saved video; start once with a video.mp4 path to create your library")?
+        match app_data.library_videos()?.into_iter().next() {
+            Some(video) => video,
+            None => {
+                #[cfg(target_os = "macos")]
+                {
+                    pick_first_video(&app_data)?
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Err(
+                        "no saved video; start once with a video.mp4 path to create your library"
+                            .into(),
+                    );
+                }
+            }
+        }
     };
     settings.last_video = Some(video_path.clone());
     app_data.save_settings(&settings)?;
@@ -64,4 +75,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     backend.run(&config).map_err(Into::into)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_first_video(app_data: &AppData) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    loop {
+        if let Some(selected) = wallpaper_macos::pick_video_blocking() {
+            return Ok(app_data.import_video(&selected)?);
+        }
+        if wallpaper_macos::confirm_choose_video() {
+            continue;
+        }
+        std::process::exit(0);
+    }
 }

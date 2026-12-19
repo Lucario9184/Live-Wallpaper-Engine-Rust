@@ -30,6 +30,8 @@ chmod 755 "$staged_app/Contents/MacOS/Hushwall"
 
 rm -rf "$app_bundle" "$dmg_path"
 ditto "$staged_app" "$app_bundle"
+codesign --force --deep --sign - "$app_bundle"
+codesign --verify --deep --strict "$app_bundle"
 
 dmg_root="$stage_dir/dmg"
 mkdir -p "$dmg_root"
